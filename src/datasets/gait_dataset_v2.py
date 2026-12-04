@@ -32,7 +32,7 @@ class SeqDataset(Dataset):
 
     def __init__(self, csv_file, frames_path="data/npy/casiab_v2/frames.npy",
                  T=30, train=False, eval_sample="center", ff_gei_m=0, eval_clips=1,
-                 return_uint8=False):
+                 return_uint8=False, aug_temporal=False):
         assert eval_sample in ("center", "linspace")
         assert ff_gei_m >= 0
         assert eval_clips >= 1
@@ -47,6 +47,7 @@ class SeqDataset(Dataset):
         self.ff_gei_m = int(ff_gei_m)
         self.eval_clips = int(eval_clips)
         self.return_uint8 = bool(return_uint8)
+        self.aug_temporal = bool(aug_temporal)
         self._frames = None  # mo mmap o moi worker, khong pickle qua process
 
     def __len__(self):
@@ -60,6 +61,12 @@ class SeqDataset(Dataset):
     def _pick(self, length):
         T = self.T
         if self.train:
+            if self.aug_temporal and length >= 24 and np.random.rand() < 0.5:
+                rate = float(np.random.uniform(0.85, 1.15))
+                lo_span = min(length, max(2, int(round(T * 0.85))))
+                span = int(np.clip(round(T * rate), lo_span, length))
+                off = int(np.random.randint(0, length - span + 1))
+                return np.linspace(off, off + span - 1, T).round().astype(int)
             if length >= T:
                 off = int(np.random.randint(0, length - T + 1))
                 return slice(off, off + T)

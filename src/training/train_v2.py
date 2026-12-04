@@ -55,6 +55,7 @@ from torch.utils.data import Sampler
 
 from src.evaluation.openset_utils_v2 import (build_model, extract_embeddings, make_dataset,
                                               make_loader, rank1_openset, to_float_input)
+from src.training.augment import AUG_CHOICES, augment_gait_batch
 from src.training.sam import SAM, disable_running_stats, enable_running_stats
 from src.training.sophia import SophiaG
 
@@ -402,6 +403,10 @@ def main():
                     help="chu ky validate (epoch) khi epoch < min_save_epoch; tu min_save_epoch luon validate moi epoch")
     ap.add_argument("--amp", action="store_true",
                     help="bat mixed precision FP16 (torch.amp.autocast) khi train tren CUDA")
+    ap.add_argument("--aug", default="none", choices=AUG_CHOICES,
+                    help="spatial gait augmentation tren GPU khi train: none, base, flip, coat, full")
+    ap.add_argument("--aug_temporal", action="store_true",
+                    help="(chi lstm/mean) bat temporal speed resampling [0.85x..1.15x] khi train")
     args = ap.parse_args()
 
     if args.tag and not re.fullmatch(r"[A-Za-z0-9]+", args.tag):
@@ -409,6 +414,8 @@ def main():
     if args.model != "lstm" and (args.incremental_loss or args.emb_pool != "mean"
                                  or args.lstm_layers != 1):
         sys.exit("--incremental_loss, --emb_pool last, --lstm_layers chi dung voi --model lstm.")
+    if args.model == "gei" and args.aug_temporal:
+        sys.exit("--aug_temporal chi dung voi --model lstm hoac mean.")
     if args.arcface_k < 1:
         sys.exit("--arcface_k phai >= 1.")
     if args.val_every < 1:
@@ -446,14 +453,16 @@ def main():
                                  "optimizer", "rho", "sam_rho", "rho_schedule", "metric_loss",
                                  "arcface", "arcface_s", "arcface_m", "arcface_k",
                                  "switch_arcface_acc", "arcface_warmup",
-                                 "sophia_k", "sophia_ef", "ema_decay", "val_every", "amp")})
+                                 "sophia_k", "sophia_ef", "ema_decay", "val_every", "amp",
+                                 "aug", "aug_temporal")})
 
     sp = args.splits
     num_classes = json.load(open(os.path.join(sp, "split_info.json")))["num_train_classes"]
     print("num_classes:", num_classes)
 
     train_ds = make_dataset(args.model, f"{sp}/train.csv", args.frames, args.T, train=True,
-                            eval_sample=args.eval_sample, ff_gei_m=args.ff_gei_m, return_uint8=True)
+                            eval_sample=args.eval_sample, ff_gei_m=args.ff_gei_m,
+                            return_uint8=True, aug_temporal=args.aug_temporal)
     val_g = make_dataset(args.model, f"{sp}/val_gallery.csv", args.frames, args.T, train=False,
                          eval_sample=args.eval_sample, ff_gei_m=args.ff_gei_m, return_uint8=True)
     val_p = make_dataset(args.model, f"{sp}/val_probe.csv", args.frames, args.T, train=False,
@@ -567,6 +576,8 @@ def main():
         run_loss, correct, total = 0.0, 0, 0
         for x, y in train_loader:
             x = to_float_input(x, device)
+            if args.aug != "none":
+                x = augment_gait_batch(x, args.aug)
             y = y.to(device, non_blocking=True)
             if args.optimizer in ("sam", "asam", "samsophia", "asamsophia"):
                 enable_running_stats(model)
