@@ -11,11 +11,24 @@ from torch.utils.data import DataLoader
 
 from src.models.cnn_gei_v2 import GEIEmbedCNN
 from src.models.cnn_lstm_v2 import CNNLSTM
+from src.models.resnet_hpp_v2 import ResGEIHPP, ResSeqHPP
+from src.models.deepgait_p3d_v2 import ResGEIPart, GaitBasePart, DeepGaitP3D
+from src.models.fast_gait_v2 import FastSetHPP, FastMTHPP, FastBiLSTMHPP
 from src.datasets.gait_dataset_v2 import GEIDataset, SeqDataset
 
 CONDS = ("nm", "bg", "cl")
-DEFAULT_DROPOUT = {"gei": 0.1, "lstm": 0.3, "mean": 0.3}
-DEFAULT_FEAT_DIM = {"gei": 1024, "lstm": 256, "mean": 256}
+DEFAULT_DROPOUT = {
+    "gei": 0.1, "lstm": 0.3, "mean": 0.3,
+    "geihpp": 0.2, "meanhpp": 0.2, "bilstmhpp": 0.2,
+    "geipart": 0.2, "gaitbase": 0.2, "deepgaitp3d": 0.2,
+    "fastset": 0.2, "fastmt": 0.2, "fastbilstm": 0.2,
+}
+DEFAULT_FEAT_DIM = {
+    "gei": 1024, "lstm": 256, "mean": 256,
+    "geihpp": 1024, "meanhpp": 1024, "bilstmhpp": 1024,
+    "geipart": 1024, "gaitbase": 1024, "deepgaitp3d": 1024,
+    "fastset": 1024, "fastmt": 1024, "fastbilstm": 1024,
+}
 
 
 def build_model(name, num_classes, dropout=None, pool="mean", feat_dim=None, lstm_layers=1):
@@ -23,18 +36,37 @@ def build_model(name, num_classes, dropout=None, pool="mean", feat_dim=None, lst
     feat_dim = DEFAULT_FEAT_DIM[name] if feat_dim is None else feat_dim
     if name == "gei":
         return GEIEmbedCNN(num_classes=num_classes, feat_dim=feat_dim, dropout=dropout)
+    if name == "geihpp":
+        return ResGEIHPP(num_classes=num_classes, feat_dim=feat_dim, dropout=dropout)
+    if name == "meanhpp":
+        return ResSeqHPP(num_classes=num_classes, temporal="mean", feat_dim=feat_dim, dropout=dropout)
+    if name == "bilstmhpp":
+        return ResSeqHPP(num_classes=num_classes, temporal="bilstm", feat_dim=feat_dim, dropout=dropout)
+    if name == "geipart":
+        return ResGEIPart(num_classes=num_classes, feat_dim=feat_dim, dropout=dropout)
+    if name == "gaitbase":
+        return GaitBasePart(num_classes=num_classes, feat_dim=feat_dim, dropout=dropout)
+    if name == "deepgaitp3d":
+        return DeepGaitP3D(num_classes=num_classes, feat_dim=feat_dim, dropout=dropout)
+    if name == "fastset":
+        return FastSetHPP(num_classes=num_classes, feat_dim=feat_dim, dropout=dropout)
+    if name == "fastmt":
+        return FastMTHPP(num_classes=num_classes, feat_dim=feat_dim, dropout=dropout)
+    if name == "fastbilstm":
+        return FastBiLSTMHPP(num_classes=num_classes, feat_dim=feat_dim, dropout=dropout)
     return CNNLSTM(num_classes, temporal=name, feat_dim=feat_dim, dropout=dropout,
                    pool=pool, lstm_layers=lstm_layers)
 
 
 def make_dataset(name, csv_file, frames_path, T, train, eval_sample="center",
-                 ff_gei_m=0, eval_clips=1, return_uint8=False, aug_temporal=False):
-    if name == "gei":
+                 ff_gei_m=0, eval_clips=1, return_uint8=False, aug_temporal=False,
+                 eval_trim=0.0):
+    if name in ("gei", "geihpp", "geipart"):
         return GEIDataset(csv_file, frames_path=frames_path, return_uint8=return_uint8)
     return SeqDataset(csv_file, frames_path=frames_path, T=T, train=train,
                       eval_sample=eval_sample, ff_gei_m=ff_gei_m,
                       eval_clips=eval_clips, return_uint8=return_uint8,
-                      aug_temporal=aug_temporal)
+                      aug_temporal=aug_temporal, eval_trim=eval_trim)
 
 
 def make_loader(dataset, batch_size, num_workers=0, pin_memory=False,
@@ -67,9 +99,10 @@ def extract_embeddings(model, dataset, device, batch_size=32, num_workers=0,
         loader = make_loader(dataset, batch_size=batch_size, num_workers=num_workers,
                              pin_memory=(device.type == "cuda"), shuffle=False)
     use_amp = amp and device.type == "cuda"
+    amp_dtype = torch.bfloat16 if (use_amp and getattr(torch.version, "hip", None)) else torch.float16
     out = []
     for x, _ in loader:
-        with torch.amp.autocast("cuda", enabled=use_amp):
+        with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
             if x.dim() == 6:  # Multi-clip averaging: (B, K, T, 1, S, S)
                 B, K = x.shape[:2]
                 xf = to_float_input(x.flatten(0, 1), device)
@@ -116,6 +149,42 @@ def rank1_openset(g_df, g_emb, p_df, p_emb):
             sim[:, g_ang == ang] = -np.inf          # bo cung goc
             nn = sim.argmax(axis=1)
             res[int(ang)] = float((g_sub[nn] == p_sub[idx]).mean() * 100)
+        per_angle[cond] = res
+
+    per_cond = {c: float(np.mean(list(r.values()))) for c, r in per_angle.items()}
+    per_cond["mean"] = float(np.mean([per_cond[c] for c in per_angle]))
+    return per_cond, per_angle
+
+
+def rank1_pairwise_openset(g_df, g_emb, p_df, p_emb):
+    """
+    Rank-1 chuan bai bao CASIA-B / OpenGait (Pairwise Cross-View, vd 11x10 = 110 cap goc).
+    Voi moi (dieu kien probe, goc probe), danh gia RIENG RE voi tung goc gallery != goc probe,
+    sau do lay trung binh cong qua cac goc gallery con lai roi trung binh qua tat ca goc probe.
+    """
+    g, p = _l2norm(g_emb), _l2norm(p_emb)
+    g_sub, g_ang = g_df["subject"].to_numpy(), g_df["angle"].to_numpy()
+    p_sub, p_ang = p_df["subject"].to_numpy(), p_df["angle"].to_numpy()
+    p_cond = p_df["cond"].to_numpy()
+    g_angs = sorted(set(g_ang))
+    g_idx_by_ang = {int(ga): np.where(g_ang == ga)[0] for ga in g_angs}
+
+    per_angle = {}
+    for cond in CONDS:
+        cm = p_cond == cond
+        if not cm.any():
+            continue
+        res = {}
+        for pa in sorted(set(p_ang[cm])):
+            p_idx = np.where(cm & (p_ang == pa))[0]
+            pair_accs = []
+            for ga, g_idx in g_idx_by_ang.items():
+                if ga == int(pa):
+                    continue
+                nn = (p[p_idx] @ g[g_idx].T).argmax(axis=1)
+                pair_accs.append(float((g_sub[g_idx[nn]] == p_sub[p_idx]).mean() * 100))
+            if pair_accs:
+                res[int(pa)] = float(np.mean(pair_accs))
         per_angle[cond] = res
 
     per_cond = {c: float(np.mean(list(r.values()))) for c, r in per_angle.items()}

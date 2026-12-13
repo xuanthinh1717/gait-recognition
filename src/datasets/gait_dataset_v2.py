@@ -32,10 +32,11 @@ class SeqDataset(Dataset):
 
     def __init__(self, csv_file, frames_path="data/npy/casiab_v2/frames.npy",
                  T=30, train=False, eval_sample="center", ff_gei_m=0, eval_clips=1,
-                 return_uint8=False, aug_temporal=False):
+                 return_uint8=False, aug_temporal=False, eval_trim=0.0):
         assert eval_sample in ("center", "linspace")
         assert ff_gei_m >= 0
         assert eval_clips >= 1
+        assert 0.0 <= eval_trim < 0.45
         self.df = pd.read_csv(csv_file, dtype=CSV_DTYPES)
         self.starts = self.df["start"].to_numpy()
         self.lengths = self.df["length"].to_numpy()
@@ -48,6 +49,7 @@ class SeqDataset(Dataset):
         self.eval_clips = int(eval_clips)
         self.return_uint8 = bool(return_uint8)
         self.aug_temporal = bool(aug_temporal)
+        self.eval_trim = float(eval_trim)
         self._frames = None  # mo mmap o moi worker, khong pickle qua process
 
     def __len__(self):
@@ -107,7 +109,11 @@ class SeqDataset(Dataset):
         label = torch.tensor(int(self.labels[idx]), dtype=torch.long)
         if not self.train and self.eval_clips > 1:
             if length > self.T:
-                offs = np.linspace(0, length - self.T, self.eval_clips).round().astype(int)
+                lo_b = int(round(length * self.eval_trim)) if self.eval_trim > 0 else 0
+                hi_b = (int(round(length * (1.0 - self.eval_trim))) - self.T) if self.eval_trim > 0 else (length - self.T)
+                if hi_b <= lo_b:
+                    lo_b, hi_b = 0, length - self.T
+                offs = np.linspace(lo_b, hi_b, self.eval_clips).round().astype(int)
                 clips = [self._extract_clip(frames, start, length, slice(int(o), int(o) + self.T)) for o in offs]
             else:
                 rel = np.arange(self.T) % length

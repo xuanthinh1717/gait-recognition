@@ -78,18 +78,24 @@ class PKSampler(Sampler):
     """
     Moi batch gom P nguoi x K video/nguoi (batch_size = P * K).
     Dam bao trong batch luon co cac cap cung nguoi (positive) va khac nguoi (negative)
-    de tinh Triplet Loss.
+    de tinh Triplet Loss. Neu conds != None (pk_balanced=True), lay mau can bang
+    giua cac dieu kien (nm/bg/cl) de moi batch luon co cap kho nm-cl.
     """
 
-    def __init__(self, labels, batch_size, k=4, seed=1):
+    def __init__(self, labels, batch_size, k=4, seed=1, conds=None):
         assert batch_size % k == 0, f"batch_size ({batch_size}) phai chia het cho pk_k ({k})"
         self.p = batch_size // k
         self.k = k
         self.seed = seed
         self.epoch = 0
         self.by_label = defaultdict(list)
+        self.by_label_cond = defaultdict(lambda: defaultdict(list))
         for idx, y in enumerate(labels):
-            self.by_label[int(y)].append(idx)
+            yi = int(y)
+            self.by_label[yi].append(idx)
+            if conds is not None:
+                self.by_label_cond[yi][str(conds[idx])].append(idx)
+        self.balanced = conds is not None and len({str(c) for c in conds}) > 1
         assert len(self.by_label) >= self.p, "So lop train it hon P nguoi moi batch"
         self.num_batches = len(labels) // batch_size
 
@@ -99,23 +105,51 @@ class PKSampler(Sampler):
     def __iter__(self):
         rng = random.Random(self.seed + self.epoch * 1009)
         self.epoch += 1
-        pools = {}
-        for y, idxs in self.by_label.items():
-            buf = list(idxs)
-            rng.shuffle(buf)
-            pools[y] = buf
-
         classes = list(self.by_label.keys())
+
+        if not self.balanced:
+            pools = {}
+            for y, idxs in self.by_label.items():
+                buf = list(idxs)
+                rng.shuffle(buf)
+                pools[y] = buf
+            for _ in range(self.num_batches):
+                chosen = rng.sample(classes, self.p)
+                batch = []
+                for y in chosen:
+                    while len(pools[y]) < self.k:
+                        buf = list(self.by_label[y])
+                        rng.shuffle(buf)
+                        pools[y].extend(buf)
+                    batch.extend(pools[y][:self.k])
+                    del pools[y][:self.k]
+                yield batch
+            return
+
+        cond_pools = {}
+        cond_keys = {}
+        for y, cmap in self.by_label_cond.items():
+            cond_pools[y] = {}
+            cond_keys[y] = sorted(cmap.keys())
+            for c, idxs in cmap.items():
+                buf = list(idxs)
+                rng.shuffle(buf)
+                cond_pools[y][c] = buf
+
         for _ in range(self.num_batches):
             chosen = rng.sample(classes, self.p)
             batch = []
             for y in chosen:
-                while len(pools[y]) < self.k:
-                    buf = list(self.by_label[y])
-                    rng.shuffle(buf)
-                    pools[y].extend(buf)
-                batch.extend(pools[y][:self.k])
-                del pools[y][:self.k]
+                cs = list(cond_keys[y])
+                rng.shuffle(cs)
+                # Uu tien lay du moi dieu kien (nm, bg, cl) truoc, phan du lay ngau nhien
+                for j in range(self.k):
+                    c = cs[j % len(cs)]
+                    if not cond_pools[y][c]:
+                        buf = list(self.by_label_cond[y][c])
+                        rng.shuffle(buf)
+                        cond_pools[y][c] = buf
+                    batch.append(cond_pools[y][c].pop())
             yield batch
 
 
@@ -145,6 +179,37 @@ def batch_hard_triplet_loss(emb, y, margin=0.2):
         hard_neg = dist.masked_fill(~neg_mask, 1e9).min(dim=1).values
 
         return F.relu(hard_pos - hard_neg + margin).mean()
+
+
+def batch_all_triplet_loss(emb, y, margin=0.2):
+    """
+    OpenGait Active-Nonzero Batch-All Triplet Loss tren khoang cach Cosine:
+    Tinh trung binh tren tat ca cac bo ba (a, p, n) con vi pham margin (> 0).
+    """
+    with torch.amp.autocast("cuda", enabled=False):
+        z = F.normalize(emb.float(), p=2, dim=1)
+        dist = (1.0 - z @ z.T).clamp(min=0.0)
+        eye = torch.eye(y.size(0), dtype=torch.bool, device=y.device)
+        same = y.unsqueeze(0) == y.unsqueeze(1)
+        pos_mask = same & ~eye
+        neg_mask = ~same
+
+        if not pos_mask.any() or not neg_mask.any():
+            return z.new_tensor(0.0)
+
+        diff = dist.unsqueeze(2) - dist.unsqueeze(1) + margin
+        valid = pos_mask.unsqueeze(2) & neg_mask.unsqueeze(1)
+        losses = F.relu(diff) * valid.float()
+        nonzero = (losses > 1e-6).float().sum().clamp(min=1.0)
+        return losses.sum() / nonzero
+
+
+def compute_metric_loss(emb, y, args):
+    if args.metric_loss == "supcon":
+        return supcon_loss(emb, y)
+    if args.metric_loss == "triplet_all":
+        return batch_all_triplet_loss(emb, y, margin=args.triplet_margin)
+    return batch_hard_triplet_loss(emb, y, margin=args.triplet_margin)
 
 
 def supcon_loss(emb, y, temperature=0.1):
@@ -281,6 +346,52 @@ def incremental_loss(model, x, y, label_smoothing=0.0,
 def compute_batch_loss(model, x, y, criterion, args, active_arcface=None, cur_m=None):
     use_arcface = args.arcface if active_arcface is None else active_arcface
     m_val = (args.arcface_m if cur_m is None else cur_m) if use_arcface else 0.0
+
+    if hasattr(model, "forward_parts"):
+        part_logits, feat_pre, feat_post = model.forward_parts(x)  # (B, P, C*K), (B, P, D), (B, P, D)
+        B, P, _ = part_logits.shape
+        out_lin_parts = part_logits
+        if args.arcface and args.arcface_k > 1:
+            out_lin_parts = out_lin_parts.view(B, P, -1, args.arcface_k).max(dim=-1).values
+        loss_lin = criterion(out_lin_parts.reshape(B * P, -1).float(), y.repeat_interleave(P))
+
+        if args.arcface and (args.switch_arcface_acc > 0 or args.arcface_warmup > 0):
+            if use_arcface and m_val > 0.0:
+                arc_losses = [
+                    criterion(arcface_logits(
+                        feat_post[:, p], model.part_neck.part_head_weight(p), y,
+                        s=args.arcface_s, m=m_val, k=args.arcface_k, return_clean=False
+                    ), y)
+                    for p in range(P)
+                ]
+                loss_arc = torch.stack(arc_losses).mean()
+                prog = min(1.0, m_val / max(args.arcface_m, 1e-6))
+                w_arc = args.arcface_weight * prog
+                loss = (1.0 - w_arc) * loss_lin + w_arc * loss_arc
+            else:
+                loss = loss_lin
+            out = out_lin_parts.mean(dim=1)
+        elif use_arcface:
+            arc_losses, clean_parts = [], []
+            for p in range(P):
+                la, ca = arcface_logits(
+                    feat_post[:, p], model.part_neck.part_head_weight(p), y,
+                    s=args.arcface_s, m=m_val, k=args.arcface_k, return_clean=True
+                )
+                arc_losses.append(criterion(la, y))
+                clean_parts.append(ca)
+            loss = torch.stack(arc_losses).mean()
+            out = torch.stack(clean_parts, dim=1).mean(dim=1)
+        else:
+            loss = loss_lin
+            out = out_lin_parts.mean(dim=1)
+
+        emb = model.part_neck.embed_from_post(feat_post)
+        if args.triplet_weight > 0:
+            m_loss = torch.stack([compute_metric_loss(feat_pre[:, p], y, args) for p in range(P)]).mean()
+            loss = loss + args.triplet_weight * m_loss
+        return loss, out, emb
+
     if args.incremental_loss:
         loss, out, emb = incremental_loss(
             model, x, y, args.label_smoothing,
@@ -301,7 +412,7 @@ def compute_batch_loss(model, x, y, criterion, args, active_arcface=None, cur_m=
             )
             loss_arc = criterion(logits_arc, y)
             prog = min(1.0, m_val / max(args.arcface_m, 1e-6))
-            w_arc = 0.15 * prog
+            w_arc = args.arcface_weight * prog
             loss = (1.0 - w_arc) * loss_lin + w_arc * loss_arc
         else:
             loss = loss_lin
@@ -316,21 +427,17 @@ def compute_batch_loss(model, x, y, criterion, args, active_arcface=None, cur_m=
         out = clean_out
     else:
         out, emb = model(x, return_embed=True)
-        if args.arcface and args.arcface_k > 1:
-            out = out.view(out.size(0), -1, args.arcface_k).max(dim=2).values
         loss = criterion(out.float(), y)
     if args.triplet_weight > 0:
-        if args.metric_loss == "supcon":
-            m_loss = supcon_loss(emb, y)
-        else:
-            m_loss = batch_hard_triplet_loss(emb, y, margin=args.triplet_margin)
-        loss = loss + args.triplet_weight * m_loss
+        loss = loss + args.triplet_weight * compute_metric_loss(emb, y, args)
     return loss, out, emb
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--model", required=True, choices=["gei", "lstm", "mean"])
+    ap.add_argument("--model", required=True,
+                    choices=["gei", "lstm", "mean", "geihpp", "meanhpp", "bilstmhpp",
+                             "geipart", "gaitbase", "deepgaitp3d", "fastset", "fastmt", "fastbilstm"])
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--epochs", type=int, default=50)
     ap.add_argument("--lr", type=float, default=1e-4)
@@ -359,9 +466,13 @@ def main():
     ap.add_argument("--triplet_margin", type=float, default=0.2)
     ap.add_argument("--pk_k", type=int, default=4,
                     help="so mau moi nguoi trong 1 batch khi triplet_weight > 0")
+    ap.add_argument("--pk_balanced", action="store_true",
+                    help="can bang dieu kien (nm/bg/cl) trong moi nguoi cua PKSampler")
     ap.add_argument("--label_smoothing", type=float, default=0.0)
     ap.add_argument("--decay_acc", type=float, default=0.0,
                     help="nguong train_acc (%%) bat dau giam lr theo cosine ve min_lr (vd 99.0; 0=tat)")
+    ap.add_argument("--lr_schedule", default="acc", choices=["acc", "cosine"],
+                    help="lich giam lr: acc (theo nguong decay_acc) hoac cosine (co dinh theo epoch sau warmup)")
     ap.add_argument("--min_lr", type=float, default=1e-5,
                     help="lr toi thieu khi giam lr (mac dinh 1e-5)")
     ap.add_argument("--ff_gei_m", type=int, default=0,
@@ -377,8 +488,8 @@ def main():
                     help="ban kinh nhieu SAM khi dung samsophia/asamsophia (mac dinh: samsophia=0.05, asamsophia=0.5)")
     ap.add_argument("--rho_schedule", default="none", choices=["none", "cos", "damped"],
                     help="lich thay doi ban kinh rho cua SAM/ASAM: none (co dinh), cos (+a -> -a), damped (a*cos(pi*t/T)*(1-t/T))")
-    ap.add_argument("--metric_loss", default="triplet", choices=["triplet", "supcon"],
-                    help="ham metric loss khi triplet_weight > 0: triplet (mac dinh) hoac supcon")
+    ap.add_argument("--metric_loss", default="triplet", choices=["triplet", "triplet_all", "supcon"],
+                    help="ham metric loss khi triplet_weight > 0: triplet, triplet_all (OpenGait) hoac supcon")
     ap.add_argument("--arcface", action="store_true",
                     help="dung ArcFace / Sub-Center ArcFace thay cho Linear head thuong")
     ap.add_argument("--arcface_s", type=float, default=30.0,
@@ -391,6 +502,8 @@ def main():
                     help="nguong train_acc (%%) bat dau chuyen sang ArcFace (0 = tat, dung arcface tu dau neu co --arcface)")
     ap.add_argument("--arcface_warmup", type=float, default=0.0,
                     help="so epoch tang dan bien do goc m tu 0 -> arcface_m (0 = bat ngay m)")
+    ap.add_argument("--arcface_weight", type=float, default=0.15,
+                    help="ty trong pha tron nhanh ArcFace trong Smooth Curriculum Blend (mac dinh 0.15)")
     ap.add_argument("--sophia_k", type=int, default=10,
                     help="chu ky cap nhat Hessian cua SophiaG (mac dinh 10 buoc)")
     ap.add_argument("--sophia_ef", type=float, default=0.0,
@@ -402,7 +515,11 @@ def main():
     ap.add_argument("--val_every", type=int, default=1,
                     help="chu ky validate (epoch) khi epoch < min_save_epoch; tu min_save_epoch luon validate moi epoch")
     ap.add_argument("--amp", action="store_true",
-                    help="bat mixed precision FP16 (torch.amp.autocast) khi train tren CUDA")
+                    help="bat mixed precision (torch.amp.autocast) khi train tren CUDA/ROCm")
+    ap.add_argument("--amp_dtype", default="auto", choices=["auto", "fp16", "bf16"],
+                    help="kieu du lieu AMP: auto (bf16 tren ROCm, fp16 tren CUDA), fp16, hoac bf16")
+    ap.add_argument("--rocm_benchmark", action="store_true",
+                    help="bat cudnn/MIOpen benchmark ngay ca tren ROCm (an toan cho model khong co 1x1 conv)")
     ap.add_argument("--aug", default="none", choices=AUG_CHOICES,
                     help="spatial gait augmentation tren GPU khi train: none, base, flip, coat, full")
     ap.add_argument("--aug_temporal", action="store_true",
@@ -414,15 +531,15 @@ def main():
     if args.model != "lstm" and (args.incremental_loss or args.emb_pool != "mean"
                                  or args.lstm_layers != 1):
         sys.exit("--incremental_loss, --emb_pool last, --lstm_layers chi dung voi --model lstm.")
-    if args.model == "gei" and args.aug_temporal:
-        sys.exit("--aug_temporal chi dung voi --model lstm hoac mean.")
+    if args.model in ("gei", "geihpp", "geipart") and args.aug_temporal:
+        sys.exit("--aug_temporal chi dung voi model chuoi frame.")
     if args.arcface_k < 1:
         sys.exit("--arcface_k phai >= 1.")
     if args.val_every < 1:
         sys.exit("--val_every phai >= 1.")
 
     if args.batch_size is None:
-        args.batch_size = 128 if args.model == "gei" else 16
+        args.batch_size = 128 if args.model in ("gei", "geihpp", "geipart") else 16
     if args.rho is None and args.optimizer in ("sam", "asam", "sophia", "samsophia", "asamsophia"):
         args.rho = {
             "sam": 0.05, "asam": 0.5, "sophia": 0.04,
@@ -441,20 +558,24 @@ def main():
     seed_everything(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     use_amp = bool(args.amp and device.type == "cuda")
+    is_rocm = bool(getattr(torch.version, "hip", None))
     if device.type == "cuda":
-        torch.backends.cudnn.benchmark = True
-    print("Device:", device, "| run:", tag, "| amp:", use_amp)
+        # ROCm MIOpen GenericSearch co the loi kernel FP16 voi 1x1 Conv khi benchmark=True
+        torch.backends.cudnn.benchmark = (not is_rocm) or args.rocm_benchmark
+    amp_dtype = torch.bfloat16 if (args.amp_dtype == "bf16" or (args.amp_dtype == "auto" and is_rocm)) else torch.float16
+    use_scaler = bool(use_amp and amp_dtype == torch.float16)
+    print("Device:", device, "| run:", tag, "| amp:", use_amp, f"({amp_dtype})" if use_amp else "")
     print("Cau hinh:", {k: v for k, v in vars(args).items()
                         if k in ("lr", "dropout", "feat_dim", "batch_size", "T", "epochs",
                                  "clip_grad", "weight_decay", "warmup_epochs", "incremental_loss",
                                  "emb_pool", "eval_sample", "triplet_weight",
-                                 "triplet_margin", "pk_k", "label_smoothing",
-                                 "decay_acc", "min_lr", "ff_gei_m", "lstm_layers",
+                                 "triplet_margin", "pk_k", "pk_balanced", "label_smoothing",
+                                 "decay_acc", "lr_schedule", "min_lr", "ff_gei_m", "lstm_layers",
                                  "optimizer", "rho", "sam_rho", "rho_schedule", "metric_loss",
                                  "arcface", "arcface_s", "arcface_m", "arcface_k",
-                                 "switch_arcface_acc", "arcface_warmup",
-                                 "sophia_k", "sophia_ef", "ema_decay", "val_every", "amp",
-                                 "aug", "aug_temporal")})
+                                 "switch_arcface_acc", "arcface_warmup", "arcface_weight",
+                                 "sophia_k", "sophia_ef", "ema_decay", "min_save_epoch",
+                                 "val_every", "amp", "amp_dtype", "aug", "aug_temporal")})
 
     sp = args.splits
     num_classes = json.load(open(os.path.join(sp, "split_info.json")))["num_train_classes"]
@@ -472,8 +593,9 @@ def main():
     persist = args.num_workers > 0
     pin_mem = device.type == "cuda"
     if args.triplet_weight > 0:
+        conds = train_ds.df["cond"].to_numpy() if (args.pk_balanced and "cond" in train_ds.df.columns) else None
         pk_sampler = PKSampler(train_ds.labels, batch_size=args.batch_size,
-                               k=args.pk_k, seed=args.seed)
+                               k=args.pk_k, seed=args.seed, conds=conds)
         train_loader = make_loader(
             train_ds, batch_size=args.batch_size, num_workers=args.num_workers,
             pin_memory=pin_mem, batch_sampler=pk_sampler,
@@ -485,7 +607,7 @@ def main():
             pin_memory=pin_mem, shuffle=True, drop_last=True,
             worker_init_fn=seed_worker, generator=gen, persistent=persist,
         )
-    val_bs = 64 if args.model == "gei" else 16
+    val_bs = 64 if args.model in ("gei", "geihpp", "geipart") else 16
     val_g_loader = make_loader(val_g, batch_size=val_bs, num_workers=args.num_workers,
                                pin_memory=pin_mem, shuffle=False, persistent=persist)
     val_p_loader = make_loader(val_p, batch_size=val_bs, num_workers=args.num_workers,
@@ -494,8 +616,11 @@ def main():
     head_classes = num_classes * args.arcface_k if args.arcface else num_classes
     model = build_model(args.model, head_classes, args.dropout, args.emb_pool,
                         feat_dim=args.feat_dim, lstm_layers=args.lstm_layers).to(device)
-    if args.arcface and args.switch_arcface_acc == 0.0 and args.arcface_warmup == 0.0 and model.head.bias is not None:
-        model.head.bias.requires_grad_(False)
+    if args.arcface and args.switch_arcface_acc == 0.0 and args.arcface_warmup == 0.0:
+        if hasattr(model, "forward_parts"):
+            model.part_neck.part_bias.requires_grad_(False)
+        elif getattr(model, "head", None) is not None and model.head.bias is not None:
+            model.head.bias.requires_grad_(False)
     print("Tham so:", sum(p.numel() for p in model.parameters()))
     criterion = nn.CrossEntropyLoss(label_smoothing=args.label_smoothing)
     base_opt_cls = optim.AdamW if args.weight_decay > 0 else optim.Adam
@@ -534,17 +659,25 @@ def main():
         csv.writer(f).writerow(
             ["epoch", "train_loss", "train_acc", "val_nm", "val_bg", "val_cl", "val_mean"])
 
-    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
+    scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
     best = -1.0
     best_epoch = 0
     decay_start_epoch = None
+    warm_end_epoch = int(math.ceil(args.warmup_epochs))
     global_step = 0
     active_arcface = args.arcface and (args.switch_arcface_acc == 0.0)
     arcface_start_epoch = 1 if active_arcface else None
     base_sam_rho = (optimizer.param_groups[0].get("sam_rho", args.rho)
                     if args.optimizer in ("sam", "asam", "samsophia", "asamsophia") else None)
     for epoch in range(1, args.epochs + 1):
-        if decay_start_epoch is not None:
+        if args.lr_schedule == "cosine" and epoch > warm_end_epoch:
+            scheduler = None
+            rem = max(1, args.epochs - warm_end_epoch)
+            prog = min(1.0, (epoch - warm_end_epoch) / rem)
+            cur_lr = args.min_lr + 0.5 * (args.lr - args.min_lr) * (1.0 + math.cos(math.pi * prog))
+            for pg in optimizer.param_groups:
+                pg["lr"] = cur_lr
+        elif decay_start_epoch is not None:
             scheduler = None
             rem = max(1, args.epochs - decay_start_epoch)
             prog = min(1.0, (epoch - decay_start_epoch) / rem)
@@ -580,54 +713,63 @@ def main():
                 x = augment_gait_batch(x, args.aug)
             y = y.to(device, non_blocking=True)
             if args.optimizer in ("sam", "asam", "samsophia", "asamsophia"):
+                # Giu nguyen mask Dropout giua buoc 1 va buoc 2 cua SAM/ASAM
+                # de gradient diff (g_adv - g_base) cua samsophia khong dinh nhieu Dropout.
+                cpu_rng = torch.get_rng_state()
+                cuda_rng = torch.cuda.get_rng_state(device) if device.type == "cuda" else None
                 enable_running_stats(model)
-                with torch.amp.autocast("cuda", enabled=use_amp):
+                with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
                     loss, out, emb = compute_batch_loss(model, x, y, criterion, args,
                                                         active_arcface=active_arcface, cur_m=cur_m)
                 scaler.scale(loss).backward()
-                if use_amp:
+                if use_scaler:
                     scaler.unscale_(optimizer)
-                    if not torch.isfinite(optimizer._grad_norm()):
-                        optimizer.zero_grad()
+                if use_amp and not torch.isfinite(optimizer._grad_norm()):
+                    optimizer.zero_grad()
+                    if use_scaler:
                         scaler.update()
-                        continue
+                    continue
                 if args.clip_grad > 0:
                     torch.nn.utils.clip_grad_norm_(model.parameters(), args.clip_grad)
                 optimizer.first_step(zero_grad=True)
-                if use_amp:
+                if use_scaler:
                     scaler.update()
 
+                torch.set_rng_state(cpu_rng)
+                if cuda_rng is not None:
+                    torch.cuda.set_rng_state(cuda_rng, device)
                 disable_running_stats(model)
-                with torch.amp.autocast("cuda", enabled=use_amp):
+                with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
                     loss2, _, _ = compute_batch_loss(model, x, y, criterion, args,
                                                      active_arcface=active_arcface, cur_m=cur_m)
                 scaler.scale(loss2).backward()
-                if use_amp:
+                if use_scaler:
                     scaler.unscale_(optimizer)
-                    if not torch.isfinite(optimizer._grad_norm()):
-                        for pg in optimizer.param_groups:
-                            for p in pg["params"]:
-                                if "old_p" in optimizer.state[p]:
-                                    p.data.copy_(optimizer.state[p]["old_p"])
-                        optimizer.zero_grad()
+                if use_amp and not torch.isfinite(optimizer._grad_norm()):
+                    for pg in optimizer.param_groups:
+                        for p in pg["params"]:
+                            if "old_p" in optimizer.state[p]:
+                                p.data.copy_(optimizer.state[p]["old_p"])
+                    optimizer.zero_grad()
+                    if use_scaler:
                         scaler.update()
-                        continue
+                    continue
                 if args.clip_grad > 0:
                     torch.nn.utils.clip_grad_norm_(model.parameters(), args.clip_grad)
                 if args.optimizer in ("samsophia", "asamsophia"):
                     optimizer.second_step(zero_grad=True, bs=x.size(0))
                 else:
                     optimizer.second_step(zero_grad=True)
-                if use_amp:
+                if use_scaler:
                     scaler.update()
             elif args.optimizer == "sophia":
                 enable_running_stats(model)
                 optimizer.zero_grad()
-                with torch.amp.autocast("cuda", enabled=use_amp):
+                with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
                     loss, out, emb = compute_batch_loss(model, x, y, criterion, args,
                                                         active_arcface=active_arcface, cur_m=cur_m)
                 scaler.scale(loss).backward()
-                if use_amp:
+                if use_scaler:
                     scaler.unscale_(optimizer)
                 if args.clip_grad > 0:
                     torch.nn.utils.clip_grad_norm_(model.parameters(), args.clip_grad)
@@ -637,13 +779,35 @@ def main():
 
                 if global_step % args.sophia_k == 0:
                     disable_running_stats(model)
-                    with torch.amp.autocast("cuda", enabled=use_amp):
-                        if args.arcface:
+                    use_arc_h = active_arcface and (
+                        (args.switch_arcface_acc == 0.0 and args.arcface_warmup == 0.0)
+                        or args.arcface_weight >= 0.5
+                    )
+                    with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+                        if hasattr(model, "forward_parts"):
+                            p_logits, _, p_post = model.forward_parts(x)
+                            P_cnt = p_logits.size(1)
+                            if use_arc_h:
+                                out_h = torch.stack([
+                                    arcface_logits(
+                                        p_post[:, p], model.part_neck.part_head_weight(p), y,
+                                        s=args.arcface_s, m=0.0, k=args.arcface_k
+                                    )
+                                    for p in range(P_cnt)
+                                ], dim=1).mean(dim=1)
+                            else:
+                                out_h = p_logits
+                                if args.arcface and args.arcface_k > 1:
+                                    out_h = out_h.view(out_h.size(0), P_cnt, -1, args.arcface_k).max(dim=-1).values
+                                out_h = out_h.mean(dim=1)
+                        elif use_arc_h:
                             emb_h = model.embed(x)
                             out_h = arcface_logits(emb_h, model.head.weight, y,
                                                    s=args.arcface_s, m=0.0, k=args.arcface_k)
                         else:
                             out_h = model(x)
+                            if args.arcface and args.arcface_k > 1:
+                                out_h = out_h.view(out_h.size(0), -1, args.arcface_k).max(dim=2).values
                         out_h_f = out_h.float()
                         with torch.no_grad():
                             y_hat = torch.distributions.Categorical(logits=out_h_f.detach()).sample()
@@ -655,11 +819,11 @@ def main():
                 global_step += 1
             else:
                 optimizer.zero_grad()
-                with torch.amp.autocast("cuda", enabled=use_amp):
+                with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
                     loss, out, emb = compute_batch_loss(model, x, y, criterion, args,
                                                         active_arcface=active_arcface, cur_m=cur_m)
                 scaler.scale(loss).backward()
-                if use_amp:
+                if use_scaler:
                     scaler.unscale_(optimizer)
                 if args.clip_grad > 0:
                     torch.nn.utils.clip_grad_norm_(model.parameters(), args.clip_grad)
@@ -721,7 +885,7 @@ def main():
             print(f"Epoch [{epoch}/{args.epochs}] lr {cur_lr:.2e}{rho_str}{m_str} loss {tr_loss:.4f} acc {tr_acc:.2f}% | "
                   f"val (bo qua, val_every={args.val_every})")
 
-        if args.decay_acc > 0 and decay_start_epoch is None and tr_acc >= args.decay_acc:
+        if args.lr_schedule == "acc" and args.decay_acc > 0 and decay_start_epoch is None and tr_acc >= args.decay_acc:
             decay_start_epoch = epoch
             print(f"  -> train_acc {tr_acc:.2f}% >= {args.decay_acc:.1f}%, "
                   f"bat dau giam lr theo cosine tu epoch {epoch + 1} ve {args.min_lr:.1e}")

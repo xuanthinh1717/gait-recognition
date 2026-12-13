@@ -11,14 +11,16 @@ Cac che do preset (--aug):
     none : khong augment (tai tao ket qua cu 100%)
     base : Spatial Affine nhe + Clip-Consistent Random Erasing (OpenGait / GaitBase)
     flip : base + Random Horizontal Flip
-    coat : base + Morphological Coat-Bulk Dilation/Erosion (GaitSSB, TPAMI 2023)
-    full : flip + coat (day du ca 4 phep khong gian)
+    coat     : base + Morphological Coat-Bulk Dilation/Erosion (GaitSSB, TPAMI 2023)
+    full     : flip + coat (day du ca 4 phep khong gian)
+    coatpart : coat + Random Torso Horizontal Band Drop (buoc model hoc dac trung chan/dau)
+    fullpart : full + Random Torso Horizontal Band Drop
 """
 import math
 import torch
 import torch.nn.functional as F
 
-AUG_CHOICES = ("none", "base", "flip", "coat", "full")
+AUG_CHOICES = ("none", "base", "flip", "coat", "full", "coatpart", "fullpart")
 
 
 def _random_hflip(x_5d: torch.Tensor, p: float = 0.5) -> torch.Tensor:
@@ -176,6 +178,35 @@ def _random_erasing(
     return x_5d.masked_fill(erase_mask, 0.0)
 
 
+def _random_torso_band_drop(
+    x_5d: torch.Tensor,
+    p: float = 0.25,
+) -> torch.Tensor:
+    """
+    Xoa ngau nhien mot dai ngang vung than/ao khoac (y in [0.18H .. 0.65H], cao 15%-30% H)
+    dong nhat tren toan bo T frame, buoc cac dai chan va dau hoc dac trung doc lap.
+    """
+    B, _, _, H, _ = x_5d.shape
+    device = x_5d.device
+    apply = torch.rand(B, device=device) < p
+    if not apply.any():
+        return x_5d
+
+    y0_lo, y0_hi = max(1, int(0.18 * H)), max(2, int(0.45 * H))
+    bh_lo, bh_hi = max(3, int(0.15 * H)), max(4, int(0.30 * H))
+    y0 = torch.randint(y0_lo, y0_hi + 1, (B,), device=device)
+    bh = torch.randint(bh_lo, bh_hi + 1, (B,), device=device)
+    y1 = (y0 + bh).clamp(max=max(y0_hi + 1, int(0.68 * H)))
+
+    ys = torch.arange(H, device=device).view(1, 1, 1, H, 1)
+    band_mask = (
+        apply.view(B, 1, 1, 1, 1)
+        & (ys >= y0.view(B, 1, 1, 1, 1))
+        & (ys < y1.view(B, 1, 1, 1, 1))
+    )
+    return x_5d.masked_fill(band_mask, 0.0)
+
+
 @torch.no_grad()
 def augment_gait_batch(x: torch.Tensor, mode: str = "none") -> torch.Tensor:
     """
@@ -195,13 +226,15 @@ def augment_gait_batch(x: torch.Tensor, mode: str = "none") -> torch.Tensor:
     else:
         raise ValueError(f"augment_gait_batch chi ho tro tensor 4D hoac 5D, nhan {tuple(x.shape)}")
 
-    if mode in ("flip", "full"):
+    if mode in ("flip", "full", "fullpart"):
         x_5d = _random_hflip(x_5d, p=0.5)
-    if mode in ("base", "flip", "coat", "full"):
+    if mode in ("base", "flip", "coat", "full", "coatpart", "fullpart"):
         x_5d = _random_affine(x_5d, p=0.5, max_deg=6.0, scale_range=(0.92, 1.08), tx_px=4.0, ty_px=2.0)
-    if mode in ("coat", "full"):
+    if mode in ("coat", "full", "coatpart", "fullpart"):
         x_5d = _random_coat_morph(x_5d, p_dil=0.35, p_ero=0.10)
-    if mode in ("base", "flip", "coat", "full"):
+    if mode in ("coatpart", "fullpart"):
+        x_5d = _random_torso_band_drop(x_5d, p=0.25)
+    if mode in ("base", "flip", "coat", "full", "coatpart", "fullpart"):
         x_5d = _random_erasing(x_5d, p=0.5, area_range=(0.05, 0.25), ratio_range=(0.3, 3.3))
 
     x_5d = x_5d.clamp(0.0, 1.0)
