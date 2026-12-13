@@ -32,7 +32,7 @@ class SeqDataset(Dataset):
 
     def __init__(self, csv_file, frames_path="data/npy/casiab_v2/frames.npy",
                  T=30, train=False, eval_sample="center", ff_gei_m=0, eval_clips=1,
-                 return_uint8=False, aug_temporal=False, eval_trim=0.0):
+                 return_uint8=False, aug_temporal=False, eval_trim=0.0, return_angle=False):
         assert eval_sample in ("center", "linspace")
         assert ff_gei_m >= 0
         assert eval_clips >= 1
@@ -41,6 +41,9 @@ class SeqDataset(Dataset):
         self.starts = self.df["start"].to_numpy()
         self.lengths = self.df["length"].to_numpy()
         self.labels = self.df["label"].to_numpy()
+        self.angles = (self.df["angle"].to_numpy(dtype=np.int64)
+                       if "angle" in self.df.columns
+                       else np.full(len(self.df), -1, dtype=np.int64))
         self.frames_path = frames_path
         self.T = T
         self.train = train
@@ -50,6 +53,7 @@ class SeqDataset(Dataset):
         self.return_uint8 = bool(return_uint8)
         self.aug_temporal = bool(aug_temporal)
         self.eval_trim = float(eval_trim)
+        self.return_angle = bool(return_angle)
         self._frames = None  # mo mmap o moi worker, khong pickle qua process
 
     def __len__(self):
@@ -119,21 +123,28 @@ class SeqDataset(Dataset):
                 rel = np.arange(self.T) % length
                 clip = self._extract_clip(frames, start, length, rel)
                 clips = [clip] * self.eval_clips
-            return torch.stack(clips, dim=0), label      # (K, T, 1, S, S)
-
-        rel = self._pick(length)
-        return self._extract_clip(frames, start, length, rel), label
+            out_x = torch.stack(clips, dim=0)            # (K, T, 1, S, S)
+        else:
+            rel = self._pick(length)
+            out_x = self._extract_clip(frames, start, length, rel)
+        if self.return_angle:
+            return out_x, label, torch.tensor(int(self.angles[idx]), dtype=torch.long)
+        return out_x, label
 
 
 class GEIDataset(Dataset):
-    def __init__(self, csv_file, frames_path=None, return_uint8=False):
+    def __init__(self, csv_file, frames_path=None, return_uint8=False, return_angle=False):
         import os
         self.df = pd.read_csv(csv_file, dtype=CSV_DTYPES)
         self.paths = self.df["gei_path"].tolist()
         self.labels = self.df["label"].to_numpy()
+        self.angles = (self.df["angle"].to_numpy(dtype=np.int64)
+                       if "angle" in self.df.columns
+                       else np.full(len(self.df), -1, dtype=np.int64))
         self.npy_idx = self.df["npy_idx"].to_numpy() if "npy_idx" in self.df.columns else None
         self.frames_path = frames_path
         self.return_uint8 = bool(return_uint8)
+        self.return_angle = bool(return_angle)
         self.use_npy = (self.npy_idx is not None and frames_path is not None
                         and os.path.exists(frames_path))
         self._frames = None
@@ -148,11 +159,14 @@ class GEIDataset(Dataset):
         return self._frames
 
     def __getitem__(self, idx):
+        label = torch.tensor(int(self.labels[idx]), dtype=torch.long)
         if self._cache is not None and idx in self._cache:
             x = self._cache[idx]
             if not self.return_uint8 and x.dtype == torch.uint8:
                 x = x.float().mul_(1.0 / 255.0)
-            return x, torch.tensor(int(self.labels[idx]), dtype=torch.long)
+            if self.return_angle:
+                return x, label, torch.tensor(int(self.angles[idx]), dtype=torch.long)
+            return x, label
         if self.use_npy:
             img = np.array(self._get_frames()[int(self.npy_idx[idx])], copy=True)
         else:
@@ -168,4 +182,6 @@ class GEIDataset(Dataset):
             x = x_u8 if self.return_uint8 else x_u8.float().mul_(1.0 / 255.0)
         else:
             x = torch.from_numpy(np.asarray(img, dtype=np.float32) * (1.0 / 255.0)).unsqueeze(0)
-        return x, torch.tensor(int(self.labels[idx]), dtype=torch.long)
+        if self.return_angle:
+            return x, label, torch.tensor(int(self.angles[idx]), dtype=torch.long)
+        return x, label

@@ -60,13 +60,15 @@ def build_model(name, num_classes, dropout=None, pool="mean", feat_dim=None, lst
 
 def make_dataset(name, csv_file, frames_path, T, train, eval_sample="center",
                  ff_gei_m=0, eval_clips=1, return_uint8=False, aug_temporal=False,
-                 eval_trim=0.0):
+                 eval_trim=0.0, return_angle=False):
     if name in ("gei", "geihpp", "geipart"):
-        return GEIDataset(csv_file, frames_path=frames_path, return_uint8=return_uint8)
+        return GEIDataset(csv_file, frames_path=frames_path, return_uint8=return_uint8,
+                          return_angle=return_angle)
     return SeqDataset(csv_file, frames_path=frames_path, T=T, train=train,
                       eval_sample=eval_sample, ff_gei_m=ff_gei_m,
                       eval_clips=eval_clips, return_uint8=return_uint8,
-                      aug_temporal=aug_temporal, eval_trim=eval_trim)
+                      aug_temporal=aug_temporal, eval_trim=eval_trim,
+                      return_angle=return_angle)
 
 
 def make_loader(dataset, batch_size, num_workers=0, pin_memory=False,

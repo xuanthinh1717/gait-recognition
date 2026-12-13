@@ -54,7 +54,8 @@ import torch.optim as optim
 from torch.utils.data import Sampler
 
 from src.evaluation.openset_utils_v2 import (build_model, extract_embeddings, make_dataset,
-                                              make_loader, rank1_openset, to_float_input)
+                                              make_loader, rank1_openset,
+                                              rank1_pairwise_openset, to_float_input)
 from src.training.augment import AUG_CHOICES, augment_gait_batch
 from src.training.sam import SAM, disable_running_stats, enable_running_stats
 from src.training.sophia import SophiaG
@@ -74,38 +75,138 @@ def seed_worker(_):
     random.seed(s)
 
 
+def _sample_stratified_angles(rng, angles_sorted, k):
+    """Chon k goc nhin phan tang trai deu vong tron goc (xoay vong ngau nhien tranh thien vi dau/cuoi)."""
+    m = len(angles_sorted)
+    if m == 0:
+        return []
+    shift = rng.randrange(m)
+    rot = angles_sorted[shift:] + angles_sorted[:shift]
+    if k <= m:
+        out = []
+        for i in range(k):
+            lo = (i * m) // k
+            hi = ((i + 1) * m) // k
+            out.append(rot[lo] if hi - lo <= 1 else rng.choice(rot[lo:hi]))
+        rng.shuffle(out)
+        return out
+    out = list(rot)
+    rng.shuffle(out)
+    return out + _sample_stratified_angles(rng, angles_sorted, k - m)
+
+
 class PKSampler(Sampler):
     """
     Moi batch gom P nguoi x K video/nguoi (batch_size = P * K).
     Dam bao trong batch luon co cac cap cung nguoi (positive) va khac nguoi (negative)
     de tinh Triplet Loss. Neu conds != None (pk_balanced=True), lay mau can bang
     giua cac dieu kien (nm/bg/cl) de moi batch luon co cap kho nm-cl.
+    Neu view_mode != "none" va angles != None: ep lay mau da goc nhin
+    ("diverse": trai deu cho tung nguoi; "shared": dung chung tap goc cho ca batch).
     """
 
-    def __init__(self, labels, batch_size, k=4, seed=1, conds=None):
+    def __init__(self, labels, batch_size, k=4, seed=1, conds=None,
+                 angles=None, view_mode="none"):
         assert batch_size % k == 0, f"batch_size ({batch_size}) phai chia het cho pk_k ({k})"
+        assert view_mode in ("none", "diverse", "shared")
         self.p = batch_size // k
         self.k = k
         self.seed = seed
         self.epoch = 0
+        self.view_mode = view_mode
         self.by_label = defaultdict(list)
         self.by_label_cond = defaultdict(lambda: defaultdict(list))
+        self.by_label_ang = defaultdict(lambda: defaultdict(list))
+        self.by_label_ang_cond = defaultdict(lambda: defaultdict(lambda: defaultdict(list)))
         for idx, y in enumerate(labels):
             yi = int(y)
             self.by_label[yi].append(idx)
-            if conds is not None:
-                self.by_label_cond[yi][str(conds[idx])].append(idx)
+            c_val = str(conds[idx]) if conds is not None else None
+            if c_val is not None:
+                self.by_label_cond[yi][c_val].append(idx)
+            if angles is not None:
+                ai = int(angles[idx])
+                self.by_label_ang[yi][ai].append(idx)
+                if c_val is not None:
+                    self.by_label_ang_cond[yi][ai][c_val].append(idx)
         self.balanced = conds is not None and len({str(c) for c in conds}) > 1
+        self.use_views = view_mode != "none" and angles is not None and len({int(a) for a in angles}) > 1
+        if self.use_views:
+            self.all_angles = sorted({int(a) for a in angles})
+            self.avail_angles = {y: sorted(amap.keys()) for y, amap in self.by_label_ang.items()}
+            self.cond_keys = ({y: sorted(cmap.keys()) for y, cmap in self.by_label_cond.items()}
+                              if self.balanced else {})
         assert len(self.by_label) >= self.p, "So lop train it hon P nguoi moi batch"
         self.num_batches = len(labels) // batch_size
 
     def __len__(self):
         return self.num_batches
 
+    def _pop_bucket(self, pools, src_list, rng):
+        if not pools:
+            pools.extend(src_list)
+            rng.shuffle(pools)
+        return pools.pop()
+
+    def _pop_view_sample(self, y, target_ang, target_cond, rng,
+                         ang_pools, ang_cond_pools, label_pools):
+        if self.balanced and target_cond is not None:
+            # 1. Dung (goc, dieu kien)
+            if target_ang in self.by_label_ang_cond[y] and target_cond in self.by_label_ang_cond[y][target_ang]:
+                return self._pop_bucket(ang_cond_pools[y][target_ang][target_cond],
+                                        self.by_label_ang_cond[y][target_ang][target_cond], rng)
+            # 2. Dung goc, khac dieu kien
+            if target_ang in self.by_label_ang[y]:
+                cands = list(self.by_label_ang_cond[y][target_ang].keys())
+                rng.shuffle(cands)
+                return self._pop_bucket(ang_cond_pools[y][target_ang][cands[0]],
+                                        self.by_label_ang_cond[y][target_ang][cands[0]], rng)
+            # 3. Goc gan nhat (uu tien dung dieu kien truoc)
+            near = sorted(self.avail_angles[y], key=lambda a: (abs(a - target_ang), rng.random()))
+            for a in near:
+                if target_cond in self.by_label_ang_cond[y][a]:
+                    return self._pop_bucket(ang_cond_pools[y][a][target_cond],
+                                            self.by_label_ang_cond[y][a][target_cond], rng)
+            for a in near:
+                cands = list(self.by_label_ang_cond[y][a].keys())
+                if cands:
+                    rng.shuffle(cands)
+                    return self._pop_bucket(ang_cond_pools[y][a][cands[0]],
+                                            self.by_label_ang_cond[y][a][cands[0]], rng)
+        else:
+            if target_ang in self.by_label_ang[y]:
+                return self._pop_bucket(ang_pools[y][target_ang], self.by_label_ang[y][target_ang], rng)
+            near = sorted(self.avail_angles[y], key=lambda a: (abs(a - target_ang), rng.random()))
+            for a in near:
+                return self._pop_bucket(ang_pools[y][a], self.by_label_ang[y][a], rng)
+        return self._pop_bucket(label_pools[y], self.by_label[y], rng)
+
     def __iter__(self):
         rng = random.Random(self.seed + self.epoch * 1009)
         self.epoch += 1
         classes = list(self.by_label.keys())
+
+        if self.use_views:
+            ang_pools = defaultdict(lambda: defaultdict(list))
+            ang_cond_pools = defaultdict(lambda: defaultdict(lambda: defaultdict(list)))
+            label_pools = defaultdict(list)
+            for _ in range(self.num_batches):
+                chosen = rng.sample(classes, self.p)
+                shared_angs = (_sample_stratified_angles(rng, self.all_angles, self.k)
+                               if self.view_mode == "shared" else None)
+                batch = []
+                for y in chosen:
+                    angs = (shared_angs if shared_angs is not None
+                            else _sample_stratified_angles(rng, self.avail_angles[y], self.k))
+                    if self.balanced:
+                        cs = list(self.cond_keys[y])
+                        rng.shuffle(cs)
+                    for j, a_t in enumerate(angs):
+                        c_t = cs[j % len(cs)] if self.balanced else None
+                        batch.append(self._pop_view_sample(
+                            y, a_t, c_t, rng, ang_pools, ang_cond_pools, label_pools))
+                yield batch
+            return
 
         if not self.balanced:
             pools = {}
@@ -153,13 +254,16 @@ class PKSampler(Sampler):
             yield batch
 
 
-def batch_hard_triplet_loss(emb, y, margin=0.2):
+def batch_hard_triplet_loss(emb, y, margin=0.2, ang=None, cross_view=False, sv_neg_weight=0.0):
     """
     Batch-Hard Triplet Loss tren khoang cach Cosine: d(u, v) = 1 - cos(u, v).
     Voi moi anchor i:
         hard_pos = max_{j: y_j == y_i} d(i, j)
         hard_neg = min_{k: y_k != y_i} d(i, k)
         loss_i   = relu(hard_pos - hard_neg + margin)
+    Neu cross_view=True va ang != None:
+        - Uu tien tinh hard_pos tren cac cap cung nguoi NHUNG KHAC GOC (fallback neu khong co).
+        - Neu sv_neg_weight > 0: cong them term ep hard_neg CUNG GOC (ang_k == ang_i).
     """
     with torch.amp.autocast("cuda", enabled=False):
         z = F.normalize(emb.float(), p=2, dim=1)
@@ -172,19 +276,36 @@ def batch_hard_triplet_loss(emb, y, margin=0.2):
         if not pos_mask.any(dim=1).all() or not neg_mask.any(dim=1).all():
             return z.new_tensor(0.0)
 
+        if cross_view and ang is not None:
+            cv_pos = pos_mask & (ang.unsqueeze(0) != ang.unsqueeze(1))
+            has_cv = cv_pos.any(dim=1)
+            eff_pos = torch.where(has_cv.unsqueeze(1), cv_pos, pos_mask)
+        else:
+            eff_pos = pos_mask
+
         # Hardest positive: gan -inf cho cac vi tri khong phai positive
-        hard_pos = dist.masked_fill(~pos_mask, -1e9).max(dim=1).values
+        hard_pos = dist.masked_fill(~eff_pos, -1e9).max(dim=1).values
 
         # Hardest negative: gan +inf cho cac vi tri cung lop
         hard_neg = dist.masked_fill(~neg_mask, 1e9).min(dim=1).values
+        loss_global = F.relu(hard_pos - hard_neg + margin).mean()
 
-        return F.relu(hard_pos - hard_neg + margin).mean()
+        if cross_view and sv_neg_weight > 0.0 and ang is not None:
+            sv_neg = neg_mask & (ang.unsqueeze(0) == ang.unsqueeze(1))
+            has_sv = sv_neg.any(dim=1)
+            if has_sv.any():
+                hard_sv_neg = dist.masked_fill(~sv_neg, 1e9).min(dim=1).values
+                loss_sv = F.relu(hard_pos - hard_sv_neg + margin)[has_sv].mean()
+                return (loss_global + sv_neg_weight * loss_sv) / (1.0 + sv_neg_weight)
+
+        return loss_global
 
 
-def batch_all_triplet_loss(emb, y, margin=0.2):
+def batch_all_triplet_loss(emb, y, margin=0.2, ang=None, cross_view=False, sv_neg_weight=0.0):
     """
     OpenGait Active-Nonzero Batch-All Triplet Loss tren khoang cach Cosine:
     Tinh trung binh tren tat ca cac bo ba (a, p, n) con vi pham margin (> 0).
+    Ho tro loc positive khac goc (cross_view) va tang trong so negative cung goc (sv_neg_weight).
     """
     with torch.amp.autocast("cuda", enabled=False):
         z = F.normalize(emb.float(), p=2, dim=1)
@@ -197,19 +318,37 @@ def batch_all_triplet_loss(emb, y, margin=0.2):
         if not pos_mask.any() or not neg_mask.any():
             return z.new_tensor(0.0)
 
+        if cross_view and ang is not None:
+            cv_pos = pos_mask & (ang.unsqueeze(0) != ang.unsqueeze(1))
+            has_cv = cv_pos.any(dim=1)
+            eff_pos = torch.where(has_cv.unsqueeze(1), cv_pos, pos_mask)
+        else:
+            eff_pos = pos_mask
+
         diff = dist.unsqueeze(2) - dist.unsqueeze(1) + margin
-        valid = pos_mask.unsqueeze(2) & neg_mask.unsqueeze(1)
+        valid = eff_pos.unsqueeze(2) & neg_mask.unsqueeze(1)
+        if cross_view and sv_neg_weight > 0.0 and ang is not None:
+            sv_neg = neg_mask & (ang.unsqueeze(0) == ang.unsqueeze(1))
+            w = 1.0 + sv_neg_weight * sv_neg.unsqueeze(1).float()
+            losses = F.relu(diff) * valid.float() * w
+            nonzero = ((losses > 1e-6).float() * w).sum().clamp(min=1.0)
+            return losses.sum() / nonzero
+
         losses = F.relu(diff) * valid.float()
         nonzero = (losses > 1e-6).float().sum().clamp(min=1.0)
         return losses.sum() / nonzero
 
 
-def compute_metric_loss(emb, y, args):
+def compute_metric_loss(emb, y, args, ang=None):
     if args.metric_loss == "supcon":
         return supcon_loss(emb, y)
+    cv = bool(getattr(args, "cross_view_triplet", False))
+    sv_w = float(getattr(args, "same_view_neg_weight", 0.0)) if cv else 0.0
     if args.metric_loss == "triplet_all":
-        return batch_all_triplet_loss(emb, y, margin=args.triplet_margin)
-    return batch_hard_triplet_loss(emb, y, margin=args.triplet_margin)
+        return batch_all_triplet_loss(emb, y, margin=args.triplet_margin,
+                                      ang=ang, cross_view=cv, sv_neg_weight=sv_w)
+    return batch_hard_triplet_loss(emb, y, margin=args.triplet_margin,
+                                   ang=ang, cross_view=cv, sv_neg_weight=sv_w)
 
 
 def supcon_loss(emb, y, temperature=0.1):
@@ -343,7 +482,7 @@ def incremental_loss(model, x, y, label_smoothing=0.0,
     return (ce * w).sum(dim=1).mean(), clean_steps[:, -1], emb
 
 
-def compute_batch_loss(model, x, y, criterion, args, active_arcface=None, cur_m=None):
+def compute_batch_loss(model, x, y, criterion, args, active_arcface=None, cur_m=None, ang=None):
     use_arcface = args.arcface if active_arcface is None else active_arcface
     m_val = (args.arcface_m if cur_m is None else cur_m) if use_arcface else 0.0
 
@@ -388,7 +527,7 @@ def compute_batch_loss(model, x, y, criterion, args, active_arcface=None, cur_m=
 
         emb = model.part_neck.embed_from_post(feat_post)
         if args.triplet_weight > 0:
-            m_loss = torch.stack([compute_metric_loss(feat_pre[:, p], y, args) for p in range(P)]).mean()
+            m_loss = torch.stack([compute_metric_loss(feat_pre[:, p], y, args, ang=ang) for p in range(P)]).mean()
             loss = loss + args.triplet_weight * m_loss
         return loss, out, emb
 
@@ -429,7 +568,7 @@ def compute_batch_loss(model, x, y, criterion, args, active_arcface=None, cur_m=
         out, emb = model(x, return_embed=True)
         loss = criterion(out.float(), y)
     if args.triplet_weight > 0:
-        loss = loss + args.triplet_weight * compute_metric_loss(emb, y, args)
+        loss = loss + args.triplet_weight * compute_metric_loss(emb, y, args, ang=ang)
     return loss, out, emb
 
 
@@ -468,6 +607,14 @@ def main():
                     help="so mau moi nguoi trong 1 batch khi triplet_weight > 0")
     ap.add_argument("--pk_balanced", action="store_true",
                     help="can bang dieu kien (nm/bg/cl) trong moi nguoi cua PKSampler")
+    ap.add_argument("--pk_view_mode", default="none", choices=["none", "diverse", "shared"],
+                    help="lay mau da goc nhin trong PKSampler: none, diverse, hoac shared (cung tap goc cho ca batch)")
+    ap.add_argument("--cross_view_triplet", action="store_true",
+                    help="loc positive khac goc nhin trong Triplet Loss va nhan manh negative cung goc")
+    ap.add_argument("--same_view_neg_weight", type=float, default=0.5,
+                    help="trong so bo sung cho negative cung goc khi --cross_view_triplet (mac dinh 0.5)")
+    ap.add_argument("--val_metric", default="pool", choices=["pool", "pairwise"],
+                    help="tieu chi chon checkpoint tot nhat tren val: pool (gating) hoac pairwise (11x10)")
     ap.add_argument("--label_smoothing", type=float, default=0.0)
     ap.add_argument("--decay_acc", type=float, default=0.0,
                     help="nguong train_acc (%%) bat dau giam lr theo cosine ve min_lr (vd 99.0; 0=tat)")
@@ -569,7 +716,9 @@ def main():
                         if k in ("lr", "dropout", "feat_dim", "batch_size", "T", "epochs",
                                  "clip_grad", "weight_decay", "warmup_epochs", "incremental_loss",
                                  "emb_pool", "eval_sample", "triplet_weight",
-                                 "triplet_margin", "pk_k", "pk_balanced", "label_smoothing",
+                                 "triplet_margin", "pk_k", "pk_balanced", "pk_view_mode",
+                                 "cross_view_triplet", "same_view_neg_weight", "val_metric",
+                                 "label_smoothing",
                                  "decay_acc", "lr_schedule", "min_lr", "ff_gei_m", "lstm_layers",
                                  "optimizer", "rho", "sam_rho", "rho_schedule", "metric_loss",
                                  "arcface", "arcface_s", "arcface_m", "arcface_k",
@@ -583,7 +732,8 @@ def main():
 
     train_ds = make_dataset(args.model, f"{sp}/train.csv", args.frames, args.T, train=True,
                             eval_sample=args.eval_sample, ff_gei_m=args.ff_gei_m,
-                            return_uint8=True, aug_temporal=args.aug_temporal)
+                            return_uint8=True, aug_temporal=args.aug_temporal,
+                            return_angle=bool(args.cross_view_triplet))
     val_g = make_dataset(args.model, f"{sp}/val_gallery.csv", args.frames, args.T, train=False,
                          eval_sample=args.eval_sample, ff_gei_m=args.ff_gei_m, return_uint8=True)
     val_p = make_dataset(args.model, f"{sp}/val_probe.csv", args.frames, args.T, train=False,
@@ -594,8 +744,10 @@ def main():
     pin_mem = device.type == "cuda"
     if args.triplet_weight > 0:
         conds = train_ds.df["cond"].to_numpy() if (args.pk_balanced and "cond" in train_ds.df.columns) else None
+        angles = train_ds.angles if args.pk_view_mode != "none" else None
         pk_sampler = PKSampler(train_ds.labels, batch_size=args.batch_size,
-                               k=args.pk_k, seed=args.seed, conds=conds)
+                               k=args.pk_k, seed=args.seed, conds=conds,
+                               angles=angles, view_mode=args.pk_view_mode)
         train_loader = make_loader(
             train_ds, batch_size=args.batch_size, num_workers=args.num_workers,
             pin_memory=pin_mem, batch_sampler=pk_sampler,
@@ -656,8 +808,10 @@ def main():
             sched_opt, lambda it: min(1.0, (it + 1) / warm_iters))
 
     with open(log_path, "w", newline="") as f:
-        csv.writer(f).writerow(
-            ["epoch", "train_loss", "train_acc", "val_nm", "val_bg", "val_cl", "val_mean"])
+        hdr = ["epoch", "train_loss", "train_acc", "val_nm", "val_bg", "val_cl", "val_mean"]
+        if args.val_metric == "pairwise":
+            hdr += ["val_pw_nm", "val_pw_bg", "val_pw_cl", "val_pw_mean"]
+        csv.writer(f).writerow(hdr)
 
     scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
     best = -1.0
@@ -707,7 +861,13 @@ def main():
 
         model.train()
         run_loss, correct, total = 0.0, 0, 0
-        for x, y in train_loader:
+        for batch in train_loader:
+            if len(batch) == 3:
+                x, y, ang = batch
+                ang = ang.to(device, non_blocking=True)
+            else:
+                x, y = batch
+                ang = None
             x = to_float_input(x, device)
             if args.aug != "none":
                 x = augment_gait_batch(x, args.aug)
@@ -720,7 +880,7 @@ def main():
                 enable_running_stats(model)
                 with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
                     loss, out, emb = compute_batch_loss(model, x, y, criterion, args,
-                                                        active_arcface=active_arcface, cur_m=cur_m)
+                                                        active_arcface=active_arcface, cur_m=cur_m, ang=ang)
                 scaler.scale(loss).backward()
                 if use_scaler:
                     scaler.unscale_(optimizer)
@@ -741,7 +901,7 @@ def main():
                 disable_running_stats(model)
                 with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
                     loss2, _, _ = compute_batch_loss(model, x, y, criterion, args,
-                                                     active_arcface=active_arcface, cur_m=cur_m)
+                                                     active_arcface=active_arcface, cur_m=cur_m, ang=ang)
                 scaler.scale(loss2).backward()
                 if use_scaler:
                     scaler.unscale_(optimizer)
@@ -767,7 +927,7 @@ def main():
                 optimizer.zero_grad()
                 with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
                     loss, out, emb = compute_batch_loss(model, x, y, criterion, args,
-                                                        active_arcface=active_arcface, cur_m=cur_m)
+                                                        active_arcface=active_arcface, cur_m=cur_m, ang=ang)
                 scaler.scale(loss).backward()
                 if use_scaler:
                     scaler.unscale_(optimizer)
@@ -821,7 +981,7 @@ def main():
                 optimizer.zero_grad()
                 with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
                     loss, out, emb = compute_batch_loss(model, x, y, criterion, args,
-                                                        active_arcface=active_arcface, cur_m=cur_m)
+                                                        active_arcface=active_arcface, cur_m=cur_m, ang=ang)
                 scaler.scale(loss).backward()
                 if use_scaler:
                     scaler.unscale_(optimizer)
@@ -851,6 +1011,7 @@ def main():
         rho_str = f" rho={cur_sam_rho:+.4f}" if (cur_sam_rho is not None and args.rho_schedule != "none") else ""
         do_val = (epoch >= args.min_save_epoch) or (epoch % args.val_every == 0) or (epoch == args.epochs)
 
+        pw_nm = pw_bg = pw_cl = pw_mean = float("nan")
         if do_val:
             # --- validation open-set: embedding + cosine tren nguoi chua tung thay ---
             if ema is not None:
@@ -867,16 +1028,37 @@ def main():
             r_mean = res["mean"]
             cond_str = (f"NM {r_nm:.1f} BG {r_bg:.1f} CL {r_cl:.1f}"
                         if "bg" in res or "cl" in res else f"NM {r_nm:.2f}")
+
+            if args.val_metric == "pairwise":
+                pw_res, _ = rank1_pairwise_openset(val_g.df, g_emb, val_p.df, p_emb)
+                pw_nm = pw_res.get("nm", float("nan"))
+                pw_bg = pw_res.get("bg", float("nan"))
+                pw_cl = pw_res.get("cl", float("nan"))
+                pw_mean = pw_res["mean"]
+                sel_score = pw_mean
+                pw_cond_str = (f"NM {pw_nm:.1f} BG {pw_bg:.1f} CL {pw_cl:.1f}"
+                               if "bg" in pw_res or "cl" in pw_res else f"NM {pw_nm:.2f}")
+                val_log_str = (f"val Pool {cond_str} mean {r_mean:.2f} | "
+                               f"val 11x10 {pw_cond_str} mean {pw_mean:.2f}")
+            else:
+                sel_score = r_mean
+                val_log_str = f"val Rank-1 {cond_str} mean {r_mean:.2f}"
+
             print(f"Epoch [{epoch}/{args.epochs}] lr {cur_lr:.2e}{rho_str}{m_str} loss {tr_loss:.4f} acc {tr_acc:.2f}% | "
-                  f"val Rank-1 {cond_str} mean {r_mean:.2f}")
+                  f"{val_log_str}")
 
             can_save = (epoch >= args.min_save_epoch) or (epoch == args.epochs and best_epoch == 0)
-            if can_save and r_mean > best:
-                best, best_epoch = r_mean, epoch
-                torch.save({"model": model.state_dict(), "args": vars(args),
-                            "num_classes": num_classes, "epoch": epoch,
-                            "val_mean": best}, ckpt_path)
-                print(f"  -> saved (best val mean Rank-1 {best:.2f})")
+            if can_save and sel_score > best:
+                best, best_epoch = sel_score, epoch
+                ckpt_obj = {
+                    "model": model.state_dict(), "args": vars(args),
+                    "num_classes": num_classes, "epoch": epoch,
+                    "val_mean": best, "val_pool_mean": r_mean, "val_metric": args.val_metric,
+                }
+                if args.val_metric == "pairwise":
+                    ckpt_obj["val_pw_mean"] = pw_mean
+                torch.save(ckpt_obj, ckpt_path)
+                print(f"  -> saved (best val {args.val_metric} Rank-1 {best:.2f})")
 
             if ema is not None:
                 ema.restore(model)
@@ -891,10 +1073,12 @@ def main():
                   f"bat dau giam lr theo cosine tu epoch {epoch + 1} ve {args.min_lr:.1e}")
 
         with open(log_path, "a", newline="") as f:
-            csv.writer(f).writerow(
-                [epoch, tr_loss, tr_acc, r_nm, r_bg, r_cl, r_mean])
+            row = [epoch, tr_loss, tr_acc, r_nm, r_bg, r_cl, r_mean]
+            if args.val_metric == "pairwise":
+                row += [pw_nm, pw_bg, pw_cl, pw_mean]
+            csv.writer(f).writerow(row)
 
-    print(f"Xong. Best epoch {best_epoch}, val mean Rank-1 {best:.2f} -> {ckpt_path}")
+    print(f"Xong. Best epoch {best_epoch}, val {args.val_metric} Rank-1 {best:.2f} -> {ckpt_path}")
 
 
 if __name__ == "__main__":

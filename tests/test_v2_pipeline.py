@@ -2,12 +2,13 @@ import types
 import torch
 import torch.nn as nn
 
-from src.datasets.gait_dataset_v2 import SeqDataset
+from src.datasets.gait_dataset_v2 import GEIDataset, SeqDataset
 from src.evaluation.openset_utils_v2 import build_model
 from src.training.augment import augment_gait_batch
 from src.training.sam import SAM, disable_running_stats, enable_running_stats
 from src.training.sophia import SophiaG
-from src.training.train_v2 import PKSampler, batch_all_triplet_loss, compute_batch_loss
+from src.training.train_v2 import (PKSampler, batch_all_triplet_loss,
+                                   batch_hard_triplet_loss, compute_batch_loss)
 
 
 def test_all_models_forward_backward():
@@ -145,3 +146,83 @@ def test_rank1_pairwise_openset():
     pc_pw, _ = rank1_pairwise_openset(g_df, g_emb, p_df, p_emb)
     assert abs(pc_pool["nm"] - 100.0) < 1e-6
     assert abs(pc_pw["nm"] - 50.0) < 1e-6
+
+
+def test_pk_view_aware_shared_and_missing_angle():
+    # 8 subjects x 11 angles x conds, deliberately missing angle 90 for subject 0
+    all_angles = list(range(0, 181, 18))
+    labels, conds, angles = [], [], []
+    for sub in range(8):
+        for cond, reps in (("nm", 4), ("bg", 2), ("cl", 2)):
+            for a in all_angles:
+                if sub == 0 and a == 90:
+                    continue
+                for _ in range(reps):
+                    labels.append(sub); conds.append(cond); angles.append(a)
+
+    sampler = PKSampler(labels, batch_size=32, k=8, seed=1, conds=conds,
+                        angles=angles, view_mode="shared")
+    for b_idx, batch in enumerate(sampler):
+        assert len(batch) == 32
+        by_sub_angs = {}
+        ang_to_subs = {}
+        for idx in batch:
+            s, a = labels[idx], angles[idx]
+            by_sub_angs.setdefault(s, set()).add(a)
+            ang_to_subs.setdefault(a, set()).add(s)
+        assert len(by_sub_angs) == 4
+        # Every subject gets at least 6 distinct views
+        for s, aset in by_sub_angs.items():
+            assert len(aset) >= 6, f"Batch {b_idx} sub {s} low view diversity: {aset}"
+        # Shared angles must induce same-view negatives across distinct subjects
+        shared_neg_views = sum(1 for subs in ang_to_subs.values() if len(subs) >= 2)
+        assert shared_neg_views >= 6, f"Batch {b_idx} lacked shared same-view negatives: {ang_to_subs}"
+        if b_idx >= 5:
+            break
+
+
+def test_cross_view_triplet_losses():
+    torch.manual_seed(0)
+    emb = torch.randn(8, 32, requires_grad=True)
+    y = torch.tensor([0, 0, 0, 0, 1, 1, 1, 1])
+    ang = torch.tensor([0, 36, 90, 144, 0, 36, 90, 144])
+
+    l_hard = batch_hard_triplet_loss(emb, y, margin=0.2, ang=ang, cross_view=True, sv_neg_weight=0.5)
+    l_all = batch_all_triplet_loss(emb, y, margin=0.2, ang=ang, cross_view=True, sv_neg_weight=0.5)
+    assert torch.isfinite(l_hard) and l_hard.item() >= 0.0
+    assert torch.isfinite(l_all) and l_all.item() >= 0.0
+    (l_hard + l_all).backward()
+    assert emb.grad is not None and torch.isfinite(emb.grad).all()
+
+    # Fallback when all positives share the same angle (should not produce NaN/0 from invalid masks)
+    emb2 = torch.randn(8, 32, requires_grad=True)
+    ang_same = torch.zeros(8, dtype=torch.long)
+    l_fb = batch_hard_triplet_loss(emb2, y, margin=0.2, ang=ang_same, cross_view=True, sv_neg_weight=0.5)
+    l_fb_all = batch_all_triplet_loss(emb2, y, margin=0.2, ang=ang_same, cross_view=True, sv_neg_weight=0.5)
+    assert torch.isfinite(l_fb) and torch.isfinite(l_fb_all)
+
+
+def test_datasets_return_angle():
+    import gc, tempfile, os, numpy as np, pandas as pd, cv2
+    with tempfile.TemporaryDirectory() as td:
+        frames_p = os.path.join(td, "frames.npy")
+        np.save(frames_p, np.zeros((10, 64, 64), dtype=np.uint8))
+        gei_p = os.path.join(td, "g.png")
+        cv2.imwrite(gei_p, np.zeros((64, 64), dtype=np.uint8))
+
+        seq_csv = os.path.join(td, "seq.csv")
+        pd.DataFrame([{"subj_dir": "001", "angle": 54, "angle_dir": "054", "start": 0, "length": 10, "label": 3}]).to_csv(seq_csv, index=False)
+        ds_s = SeqDataset(seq_csv, frames_path=frames_p, T=6, train=True, return_angle=True)
+        xs, ys, angs = ds_s[0]
+        assert xs.shape == (6, 1, 64, 64) and int(ys) == 3 and int(angs) == 54
+        del ds_s
+        gc.collect()
+
+        gei_csv = os.path.join(td, "gei.csv")
+        pd.DataFrame([{"subj_dir": "001", "angle": 126, "angle_dir": "126", "gei_path": gei_p, "label": 2}]).to_csv(gei_csv, index=False)
+        ds_g = GEIDataset(gei_csv, return_angle=True)
+        xg, yg, angg = ds_g[0]
+        assert xg.shape == (1, 64, 64) and int(yg) == 2 and int(angg) == 126
+        # Second read hits GEIDataset._cache
+        xg2, yg2, angg2 = ds_g[0]
+        assert int(yg2) == 2 and int(angg2) == 126
