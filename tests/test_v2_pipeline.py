@@ -8,7 +8,8 @@ from src.training.augment import augment_gait_batch
 from src.training.sam import SAM, disable_running_stats, enable_running_stats
 from src.training.sophia import SophiaG
 from src.training.train_v2 import (PKSampler, batch_all_triplet_loss,
-                                   batch_hard_triplet_loss, compute_batch_loss)
+                                   batch_hard_triplet_loss, compute_batch_loss,
+                                   grad_reverse)
 
 
 def test_all_models_forward_backward():
@@ -25,6 +26,9 @@ def test_all_models_forward_backward():
         ("fastset", (4, 8, 1, 64, 64), 1024),
         ("fastmt", (4, 8, 1, 64, 64), 1024),
         ("fastbilstm", (4, 8, 1, 64, 64), 1024),
+        ("fastpartattn", (4, 8, 1, 64, 64), 1024),
+        ("fastgl", (4, 8, 1, 64, 64), 1024),
+        ("fastres", (4, 8, 1, 64, 64), 1024),
     ]
     for name, shape, fd in specs:
         m = build_model(name, num_classes=16, feat_dim=fd)
@@ -226,3 +230,40 @@ def test_datasets_return_angle():
         # Second read hits GEIDataset._cache
         xg2, yg2, angg2 = ds_g[0]
         assert int(yg2) == 2 and int(angg2) == 126
+
+
+def test_grl_view_adversarial_gradient_reversal():
+    x = torch.randn(4, 16, requires_grad=True)
+    y = grad_reverse(x, lambd=0.25)
+    loss_g = (y * 2.0).sum()
+    loss_g.backward()
+    assert torch.allclose(x.grad, torch.full_like(x, -0.5))
+
+    m = build_model("fastmt", num_classes=8, feat_dim=256)
+    vh = nn.Sequential(nn.Linear(256, 32, bias=False), nn.BatchNorm1d(32), nn.ReLU(), nn.Linear(32, 4))
+    params = list(m.parameters()) + list(vh.parameters())
+    opt = SAM(params, torch.optim.AdamW, rho=0.5, adaptive=True, lr=1e-3)
+    crit = nn.CrossEntropyLoss()
+    args = types.SimpleNamespace(
+        incremental_loss=False, label_smoothing=0.0, arcface=False, arcface_s=30.0,
+        arcface_m=0.35, arcface_k=1, switch_arcface_acc=0.0, arcface_warmup=0.0,
+        arcface_weight=0.2, triplet_weight=1.0, triplet_margin=0.2, metric_loss="triplet",
+        cross_view_triplet=True, same_view_neg_weight=0.5,
+    )
+    xi = torch.rand(8, 6, 1, 64, 64)
+    yi = torch.tensor([0, 0, 1, 1, 2, 2, 3, 3])
+    angi = torch.tensor([0, 90, 0, 90, 18, 108, 18, 108])
+    v_tgt = torch.tensor([0, 2, 0, 2, 1, 3, 1, 3])
+
+    m.train(); vh.train()
+    enable_running_stats(m); enable_running_stats(vh)
+    loss1, _, _ = compute_batch_loss(m, xi, yi, crit, args, ang=angi, view_head=vh, view_targets=v_tgt, grl_lambda=0.15)
+    loss1.backward()
+    assert torch.isfinite(opt._grad_norm())
+    opt.first_step(zero_grad=True)
+
+    disable_running_stats(m); disable_running_stats(vh)
+    loss2, _, _ = compute_batch_loss(m, xi, yi, crit, args, ang=angi, view_head=vh, view_targets=v_tgt, grl_lambda=0.15)
+    loss2.backward()
+    assert torch.isfinite(opt._grad_norm())
+    opt.second_step(zero_grad=True)

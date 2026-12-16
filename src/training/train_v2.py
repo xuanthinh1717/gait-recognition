@@ -53,8 +53,8 @@ import torch.nn.functional as F
 import torch.optim as optim
 from torch.utils.data import Sampler
 
-from src.evaluation.openset_utils_v2 import (build_model, extract_embeddings, make_dataset,
-                                              make_loader, rank1_openset,
+from src.evaluation.openset_utils_v2 import (DEFAULT_FEAT_DIM, build_model, extract_embeddings,
+                                              make_dataset, make_loader, rank1_openset,
                                               rank1_pairwise_openset, to_float_input)
 from src.training.augment import AUG_CHOICES, augment_gait_batch
 from src.training.sam import SAM, disable_running_stats, enable_running_stats
@@ -482,7 +482,24 @@ def incremental_loss(model, x, y, label_smoothing=0.0,
     return (ce * w).sum(dim=1).mean(), clean_steps[:, -1], emb
 
 
-def compute_batch_loss(model, x, y, criterion, args, active_arcface=None, cur_m=None, ang=None):
+class _GradReverse(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, lambd):
+        ctx.lambd = float(lambd)
+        return x.view_as(x)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        return -ctx.lambd * grad_output, None
+
+
+def grad_reverse(x, lambd=1.0):
+    """Gradient Reversal Layer (DANN): dao dau gradient khi truyen nguoc ve backbone."""
+    return _GradReverse.apply(x, lambd)
+
+
+def compute_batch_loss(model, x, y, criterion, args, active_arcface=None, cur_m=None,
+                       ang=None, view_head=None, view_targets=None, grl_lambda=0.0):
     use_arcface = args.arcface if active_arcface is None else active_arcface
     m_val = (args.arcface_m if cur_m is None else cur_m) if use_arcface else 0.0
 
@@ -529,6 +546,9 @@ def compute_batch_loss(model, x, y, criterion, args, active_arcface=None, cur_m=
         if args.triplet_weight > 0:
             m_loss = torch.stack([compute_metric_loss(feat_pre[:, p], y, args, ang=ang) for p in range(P)]).mean()
             loss = loss + args.triplet_weight * m_loss
+        if view_head is not None and view_targets is not None and grl_lambda > 0.0:
+            v_feat = grad_reverse(F.normalize(emb.float(), p=2, dim=1), grl_lambda)
+            loss = loss + F.cross_entropy(view_head(v_feat).float(), view_targets)
         return loss, out, emb
 
     if args.incremental_loss:
@@ -569,6 +589,9 @@ def compute_batch_loss(model, x, y, criterion, args, active_arcface=None, cur_m=
         loss = criterion(out.float(), y)
     if args.triplet_weight > 0:
         loss = loss + args.triplet_weight * compute_metric_loss(emb, y, args, ang=ang)
+    if view_head is not None and view_targets is not None and grl_lambda > 0.0:
+        v_feat = grad_reverse(F.normalize(emb.float(), p=2, dim=1), grl_lambda)
+        loss = loss + F.cross_entropy(view_head(v_feat).float(), view_targets)
     return loss, out, emb
 
 
@@ -576,7 +599,9 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True,
                     choices=["gei", "lstm", "mean", "geihpp", "meanhpp", "bilstmhpp",
-                             "geipart", "gaitbase", "deepgaitp3d", "fastset", "fastmt", "fastbilstm"])
+                             "geipart", "gaitbase", "deepgaitp3d",
+                             "fastset", "fastmt", "fastbilstm",
+                             "fastpartattn", "fastgl", "fastres"])
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--epochs", type=int, default=50)
     ap.add_argument("--lr", type=float, default=1e-4)
@@ -613,6 +638,8 @@ def main():
                     help="loc positive khac goc nhin trong Triplet Loss va nhan manh negative cung goc")
     ap.add_argument("--same_view_neg_weight", type=float, default=0.5,
                     help="trong so bo sung cho negative cung goc khi --cross_view_triplet (mac dinh 0.5)")
+    ap.add_argument("--grl_weight", type=float, default=0.0,
+                    help="he so toi da cua GRL View-Adversarial Classifier (0 = tat)")
     ap.add_argument("--val_metric", default="pool", choices=["pool", "pairwise"],
                     help="tieu chi chon checkpoint tot nhat tren val: pool (gating) hoac pairwise (11x10)")
     ap.add_argument("--label_smoothing", type=float, default=0.0)
@@ -717,7 +744,7 @@ def main():
                                  "clip_grad", "weight_decay", "warmup_epochs", "incremental_loss",
                                  "emb_pool", "eval_sample", "triplet_weight",
                                  "triplet_margin", "pk_k", "pk_balanced", "pk_view_mode",
-                                 "cross_view_triplet", "same_view_neg_weight", "val_metric",
+                                 "cross_view_triplet", "same_view_neg_weight", "grl_weight", "val_metric",
                                  "label_smoothing",
                                  "decay_acc", "lr_schedule", "min_lr", "ff_gei_m", "lstm_layers",
                                  "optimizer", "rho", "sam_rho", "rho_schedule", "metric_loss",
@@ -733,7 +760,7 @@ def main():
     train_ds = make_dataset(args.model, f"{sp}/train.csv", args.frames, args.T, train=True,
                             eval_sample=args.eval_sample, ff_gei_m=args.ff_gei_m,
                             return_uint8=True, aug_temporal=args.aug_temporal,
-                            return_angle=bool(args.cross_view_triplet))
+                            return_angle=bool(args.cross_view_triplet or args.grl_weight > 0.0))
     val_g = make_dataset(args.model, f"{sp}/val_gallery.csv", args.frames, args.T, train=False,
                          eval_sample=args.eval_sample, ff_gei_m=args.ff_gei_m, return_uint8=True)
     val_p = make_dataset(args.model, f"{sp}/val_probe.csv", args.frames, args.T, train=False,
@@ -774,27 +801,48 @@ def main():
         elif getattr(model, "head", None) is not None and model.head.bias is not None:
             model.head.bias.requires_grad_(False)
     print("Tham so:", sum(p.numel() for p in model.parameters()))
+    view_head = None
+    ang_lut = None
+    min_ang = max_ang = 0
+    if args.grl_weight > 0.0:
+        uniq_angs = sorted({int(a) for a in train_ds.angles})
+        min_ang, max_ang = min(uniq_angs), max(uniq_angs)
+        ang_lut = torch.full((max_ang - min_ang + 1,), -1, dtype=torch.long, device=device)
+        for vid, av in enumerate(uniq_angs):
+            ang_lut[av - min_ang] = vid
+        emb_dim = (model.head.in_features if getattr(model, "head", None) is not None
+                   else (args.feat_dim or DEFAULT_FEAT_DIM[args.model]))
+        view_head = nn.Sequential(
+            nn.Linear(emb_dim, 256, bias=False),
+            nn.BatchNorm1d(256),
+            nn.ReLU(inplace=True),
+            nn.Dropout(0.2),
+            nn.Linear(256, len(uniq_angs)),
+        ).to(device)
+        print(f"GRL View-Adversarial: {len(uniq_angs)} views, grl_weight={args.grl_weight}")
+
+    train_params = list(model.parameters()) + (list(view_head.parameters()) if view_head is not None else [])
     criterion = nn.CrossEntropyLoss(label_smoothing=args.label_smoothing)
     base_opt_cls = optim.AdamW if args.weight_decay > 0 else optim.Adam
     opt_kwargs = {"lr": args.lr, "weight_decay": args.weight_decay} if args.weight_decay > 0 else {"lr": args.lr}
     if args.optimizer == "sam":
-        optimizer = SAM(model.parameters(), base_opt_cls, rho=args.rho, adaptive=False, **opt_kwargs)
+        optimizer = SAM(train_params, base_opt_cls, rho=args.rho, adaptive=False, **opt_kwargs)
     elif args.optimizer == "asam":
-        optimizer = SAM(model.parameters(), base_opt_cls, rho=args.rho, adaptive=True, **opt_kwargs)
+        optimizer = SAM(train_params, base_opt_cls, rho=args.rho, adaptive=True, **opt_kwargs)
     elif args.optimizer == "sophia":
-        optimizer = SophiaG(model.parameters(), lr=args.lr, rho=args.rho,
+        optimizer = SophiaG(train_params, lr=args.lr, rho=args.rho,
                             weight_decay=args.weight_decay, ef_weight=args.sophia_ef)
     elif args.optimizer in ("samsophia", "asamsophia"):
         is_adaptive = (args.optimizer == "asamsophia")
         sam_rho = args.sam_rho if args.sam_rho is not None else (0.5 if is_adaptive else 0.05)
         ef_w = args.sophia_ef if args.sophia_ef > 0.0 else 1.0
         optimizer = SAM(
-            model.parameters(), SophiaG, rho=sam_rho, adaptive=is_adaptive,
+            train_params, SophiaG, rho=sam_rho, adaptive=is_adaptive,
             base_rho=args.rho, lr=args.lr, betas=(0.9, 0.999),
             weight_decay=args.weight_decay, ef_weight=ef_w,
         )
     else:
-        optimizer = base_opt_cls(model.parameters(), **opt_kwargs)
+        optimizer = base_opt_cls(train_params, **opt_kwargs)
 
     ema = ModelEMA(model, decay=args.ema_decay) if args.ema_decay > 0.0 else None
 
@@ -860,6 +908,10 @@ def main():
             cur_m = 0.0
 
         model.train()
+        if view_head is not None:
+            view_head.train()
+        p_grl = epoch / max(1, args.epochs)
+        cur_grl = args.grl_weight * (2.0 / (1.0 + math.exp(-5.0 * p_grl)) - 1.0) if args.grl_weight > 0.0 else 0.0
         run_loss, correct, total = 0.0, 0, 0
         for batch in train_loader:
             if len(batch) == 3:
@@ -868,6 +920,8 @@ def main():
             else:
                 x, y = batch
                 ang = None
+            view_targets = (ang_lut[(ang - min_ang).clamp(0, max_ang - min_ang)]
+                            if (view_head is not None and ang is not None) else None)
             x = to_float_input(x, device)
             if args.aug != "none":
                 x = augment_gait_batch(x, args.aug)
@@ -878,9 +932,14 @@ def main():
                 cpu_rng = torch.get_rng_state()
                 cuda_rng = torch.cuda.get_rng_state(device) if device.type == "cuda" else None
                 enable_running_stats(model)
+                if view_head is not None:
+                    enable_running_stats(view_head)
                 with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
-                    loss, out, emb = compute_batch_loss(model, x, y, criterion, args,
-                                                        active_arcface=active_arcface, cur_m=cur_m, ang=ang)
+                    loss, out, emb = compute_batch_loss(
+                        model, x, y, criterion, args,
+                        active_arcface=active_arcface, cur_m=cur_m, ang=ang,
+                        view_head=view_head, view_targets=view_targets, grl_lambda=cur_grl,
+                    )
                 scaler.scale(loss).backward()
                 if use_scaler:
                     scaler.unscale_(optimizer)
@@ -890,7 +949,7 @@ def main():
                         scaler.update()
                     continue
                 if args.clip_grad > 0:
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), args.clip_grad)
+                    torch.nn.utils.clip_grad_norm_(train_params, args.clip_grad)
                 optimizer.first_step(zero_grad=True)
                 if use_scaler:
                     scaler.update()
@@ -899,9 +958,14 @@ def main():
                 if cuda_rng is not None:
                     torch.cuda.set_rng_state(cuda_rng, device)
                 disable_running_stats(model)
+                if view_head is not None:
+                    disable_running_stats(view_head)
                 with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
-                    loss2, _, _ = compute_batch_loss(model, x, y, criterion, args,
-                                                     active_arcface=active_arcface, cur_m=cur_m, ang=ang)
+                    loss2, _, _ = compute_batch_loss(
+                        model, x, y, criterion, args,
+                        active_arcface=active_arcface, cur_m=cur_m, ang=ang,
+                        view_head=view_head, view_targets=view_targets, grl_lambda=cur_grl,
+                    )
                 scaler.scale(loss2).backward()
                 if use_scaler:
                     scaler.unscale_(optimizer)
@@ -915,7 +979,7 @@ def main():
                         scaler.update()
                     continue
                 if args.clip_grad > 0:
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), args.clip_grad)
+                    torch.nn.utils.clip_grad_norm_(train_params, args.clip_grad)
                 if args.optimizer in ("samsophia", "asamsophia"):
                     optimizer.second_step(zero_grad=True, bs=x.size(0))
                 else:
@@ -924,15 +988,20 @@ def main():
                     scaler.update()
             elif args.optimizer == "sophia":
                 enable_running_stats(model)
+                if view_head is not None:
+                    enable_running_stats(view_head)
                 optimizer.zero_grad()
                 with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
-                    loss, out, emb = compute_batch_loss(model, x, y, criterion, args,
-                                                        active_arcface=active_arcface, cur_m=cur_m, ang=ang)
+                    loss, out, emb = compute_batch_loss(
+                        model, x, y, criterion, args,
+                        active_arcface=active_arcface, cur_m=cur_m, ang=ang,
+                        view_head=view_head, view_targets=view_targets, grl_lambda=cur_grl,
+                    )
                 scaler.scale(loss).backward()
                 if use_scaler:
                     scaler.unscale_(optimizer)
                 if args.clip_grad > 0:
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), args.clip_grad)
+                    torch.nn.utils.clip_grad_norm_(train_params, args.clip_grad)
                 scaler.step(optimizer, bs=x.size(0))
                 scaler.update()
                 optimizer.zero_grad()
@@ -980,13 +1049,16 @@ def main():
             else:
                 optimizer.zero_grad()
                 with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
-                    loss, out, emb = compute_batch_loss(model, x, y, criterion, args,
-                                                        active_arcface=active_arcface, cur_m=cur_m, ang=ang)
+                    loss, out, emb = compute_batch_loss(
+                        model, x, y, criterion, args,
+                        active_arcface=active_arcface, cur_m=cur_m, ang=ang,
+                        view_head=view_head, view_targets=view_targets, grl_lambda=cur_grl,
+                    )
                 scaler.scale(loss).backward()
                 if use_scaler:
                     scaler.unscale_(optimizer)
                 if args.clip_grad > 0:
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), args.clip_grad)
+                    torch.nn.utils.clip_grad_norm_(train_params, args.clip_grad)
                 scaler.step(optimizer)
                 scaler.update()
 
