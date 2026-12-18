@@ -29,6 +29,7 @@ def test_all_models_forward_backward():
         ("fastpartattn", (4, 8, 1, 64, 64), 1024),
         ("fastgl", (4, 8, 1, 64, 64), 1024),
         ("fastres", (4, 8, 1, 64, 64), 1024),
+        ("fastmtpart", (4, 8, 1, 64, 64), 1024),
     ]
     for name, shape, fd in specs:
         m = build_model(name, num_classes=16, feat_dim=fd)
@@ -59,6 +60,23 @@ def test_part_wise_losses_and_batch_all():
     loss, out, emb = compute_batch_loss(m, x, y, crit, args, active_arcface=True, cur_m=0.2)
     assert out.shape == (8, 8)
     assert emb.shape == (8, 256)
+    loss.backward()
+
+
+def test_fastmtpart_cross_view_part_loss():
+    m = build_model("fastmtpart", num_classes=8, feat_dim=256)
+    x = torch.rand(8, 6, 1, 64, 64)
+    y = torch.tensor([0, 0, 1, 1, 2, 2, 3, 3])
+    ang = torch.tensor([0, 90, 0, 90, 0, 90, 0, 90])
+    args = types.SimpleNamespace(
+        incremental_loss=False, label_smoothing=0.1, arcface=True, arcface_s=30.0,
+        arcface_m=0.35, arcface_k=1, switch_arcface_acc=75.0, arcface_warmup=8.0,
+        arcface_weight=0.20, triplet_weight=1.0, triplet_margin=0.2, metric_loss="triplet",
+        cross_view_triplet=True, same_view_neg_weight=0.5,
+    )
+    crit = nn.CrossEntropyLoss(label_smoothing=0.1)
+    loss, out, emb = compute_batch_loss(m, x, y, crit, args, active_arcface=True, cur_m=0.2, ang=ang)
+    assert out.shape == (8, 8) and emb.shape == (8, 256)
     loss.backward()
 
 

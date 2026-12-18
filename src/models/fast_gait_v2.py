@@ -16,9 +16,11 @@ import torch.nn.functional as F
 
 try:
     from src.models.cnn_model_attention import CBAMBlock
+    from src.models.deepgait_p3d_v2 import SeparatePartBNNeck
     from src.models.resnet_hpp_v2 import BasicResBlock
 except ImportError:
     from cnn_model_attention import CBAMBlock
+    from deepgait_p3d_v2 import SeparatePartBNNeck
     from resnet_hpp_v2 import BasicResBlock
 
 
@@ -164,6 +166,36 @@ class FastMTHPP(nn.Module):
         emb = self.embed(x)
         logits = self.head(self.drop(emb))
         return (logits, emb) if return_embed else logits
+
+
+class FastMTPart(FastMTHPP):
+    """
+    --model fastmtpart:
+        FastGaitCNN (3x3 thuan, ROCm-safe) + MCM-1D (k=3, k=5) + Temporal SetPool
+        -> SeparatePartBNNeck (16 Part-FC + Part-BNNeck + Part-ArcFace + Part-Triplet + Per-Part L2 norm).
+    """
+
+    def __init__(self, num_classes, feat_dim=1024, dropout=0.2):
+        super().__init__(num_classes, feat_dim=feat_dim, dropout=dropout)
+        del self.part_proj, self.bn, self.drop, self.head
+        self.part_neck = SeparatePartBNNeck(
+            128, num_parts=16, out_dim=feat_dim,
+            num_classes=num_classes, dropout=dropout,
+        )
+
+    def forward_parts(self, x):
+        return self.part_neck.forward_parts(self._encode_parts(x))
+
+    def embed(self, x):
+        _, _, feat_post = self.forward_parts(x)
+        return self.part_neck.embed_from_post(feat_post)
+
+    def forward(self, x, return_embed=False):
+        part_logits, _, feat_post = self.forward_parts(x)
+        logits = part_logits.mean(dim=1)
+        if return_embed:
+            return logits, self.part_neck.embed_from_post(feat_post)
+        return logits
 
 
 class FastBiLSTMHPP(nn.Module):

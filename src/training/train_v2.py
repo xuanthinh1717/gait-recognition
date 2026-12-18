@@ -600,7 +600,7 @@ def main():
     ap.add_argument("--model", required=True,
                     choices=["gei", "lstm", "mean", "geihpp", "meanhpp", "bilstmhpp",
                              "geipart", "gaitbase", "deepgaitp3d",
-                             "fastset", "fastmt", "fastbilstm",
+                             "fastset", "fastmt", "fastmtpart", "fastbilstm",
                              "fastpartattn", "fastgl", "fastres"])
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--epochs", type=int, default=50)
