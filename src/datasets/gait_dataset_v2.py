@@ -32,8 +32,10 @@ class SeqDataset(Dataset):
 
     def __init__(self, csv_file, frames_path="data/npy/casiab_v2/frames.npy",
                  T=30, train=False, eval_sample="center", ff_gei_m=0, eval_clips=1,
-                 return_uint8=False, aug_temporal=False, eval_trim=0.0, return_angle=False):
+                 return_uint8=False, aug_temporal=False, eval_trim=0.0, return_angle=False,
+                 train_sample="clip"):
         assert eval_sample in ("center", "linspace")
+        assert train_sample in ("clip", "full", "random")
         assert ff_gei_m >= 0
         assert eval_clips >= 1
         assert 0.0 <= eval_trim < 0.45
@@ -48,6 +50,7 @@ class SeqDataset(Dataset):
         self.T = T
         self.train = train
         self.eval_sample = eval_sample
+        self.train_sample = train_sample
         self.ff_gei_m = int(ff_gei_m)
         self.eval_clips = int(eval_clips)
         self.return_uint8 = bool(return_uint8)
@@ -67,6 +70,18 @@ class SeqDataset(Dataset):
     def _pick(self, length):
         T = self.T
         if self.train:
+            if self.train_sample == "full":
+                if length >= T:
+                    edges = np.linspace(0, length, T + 1)
+                    lo = edges[:-1].astype(int)
+                    hi = np.clip(np.maximum(lo + 1, edges[1:].astype(int)), lo + 1, length)
+                    return np.random.randint(lo, hi)
+                idx = np.concatenate([np.arange(length),
+                                      np.random.randint(0, length, T - length)])
+                idx.sort()
+                return idx
+            if self.train_sample == "random":
+                return np.sort(np.random.choice(length, T, replace=(length < T)))
             if self.aug_temporal and length >= 24 and np.random.rand() < 0.5:
                 rate = float(np.random.uniform(0.85, 1.15))
                 lo_span = min(length, max(2, int(round(T * 0.85))))

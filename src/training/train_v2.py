@@ -698,6 +698,8 @@ def main():
                     help="spatial gait augmentation tren GPU khi train: none, base, flip, coat, full")
     ap.add_argument("--aug_temporal", action="store_true",
                     help="(chi lstm/mean) bat temporal speed resampling [0.85x..1.15x] khi train")
+    ap.add_argument("--train_sample", default="clip", choices=["clip", "full", "random"],
+                    help="(chi chuoi T-frame) clip: 1 doan lien tiep; full: phan tang toan bo video; random: ngau nhien sap xep")
     args = ap.parse_args()
 
     if args.tag and not re.fullmatch(r"[A-Za-z0-9]+", args.tag):
@@ -751,7 +753,7 @@ def main():
                                  "arcface", "arcface_s", "arcface_m", "arcface_k",
                                  "switch_arcface_acc", "arcface_warmup", "arcface_weight",
                                  "sophia_k", "sophia_ef", "ema_decay", "min_save_epoch",
-                                 "val_every", "amp", "amp_dtype", "aug", "aug_temporal")})
+                                 "val_every", "amp", "amp_dtype", "aug", "aug_temporal", "train_sample")})
 
     sp = args.splits
     num_classes = json.load(open(os.path.join(sp, "split_info.json")))["num_train_classes"]
@@ -760,7 +762,8 @@ def main():
     train_ds = make_dataset(args.model, f"{sp}/train.csv", args.frames, args.T, train=True,
                             eval_sample=args.eval_sample, ff_gei_m=args.ff_gei_m,
                             return_uint8=True, aug_temporal=args.aug_temporal,
-                            return_angle=bool(args.cross_view_triplet or args.grl_weight > 0.0))
+                            return_angle=bool(args.cross_view_triplet or args.grl_weight > 0.0),
+                            train_sample=args.train_sample)
     val_g = make_dataset(args.model, f"{sp}/val_gallery.csv", args.frames, args.T, train=False,
                          eval_sample=args.eval_sample, ff_gei_m=args.ff_gei_m, return_uint8=True)
     val_p = make_dataset(args.model, f"{sp}/val_probe.csv", args.frames, args.T, train=False,

@@ -267,3 +267,51 @@ def test_grl_view_adversarial_gradient_reversal():
     loss2.backward()
     assert torch.isfinite(opt._grad_norm())
     opt.second_step(zero_grad=True)
+
+
+def test_train_sample_full_and_random():
+    import gc
+    import os
+    import tempfile
+    import numpy as np
+    import pandas as pd
+
+    with tempfile.TemporaryDirectory() as tmp:
+        frames_path = os.path.join(tmp, "frames.npy")
+        csv_path = os.path.join(tmp, "train.csv")
+        arr = np.random.randint(0, 255, size=(120, 64, 64), dtype=np.uint8)
+        np.save(frames_path, arr)
+        pd.DataFrame({
+            "start": [0, 90],
+            "length": [90, 12],
+            "label": [0, 1],
+            "angle": [0, 54],
+        }).to_csv(csv_path, index=False)
+
+        ds_full = SeqDataset(csv_path, frames_path=frames_path, T=30, train=True, train_sample="full")
+        for _ in range(5):
+            idx_long = ds_full._pick(90)
+            assert len(idx_long) == 30
+            assert np.all(np.diff(idx_long) > 0), f"Expected strictly increasing bins: {idx_long}"
+            assert idx_long[0] < 5 and idx_long[-1] >= 85
+            idx_short = ds_full._pick(12)
+            assert len(idx_short) == 30
+            assert np.all(np.diff(idx_short) >= 0)
+            assert set(range(12)).issubset(set(idx_short.tolist()))
+        x_long, y_long = ds_full[0]
+        x_short, y_short = ds_full[1]
+        assert x_long.shape == (30, 1, 64, 64) and int(y_long) == 0
+        assert x_short.shape == (30, 1, 64, 64) and int(y_short) == 1
+
+        ds_rand = SeqDataset(csv_path, frames_path=frames_path, T=30, train=True, train_sample="random")
+        for _ in range(5):
+            r_long = ds_rand._pick(90)
+            assert len(r_long) == 30 and len(set(r_long.tolist())) == 30
+            assert np.all(np.diff(r_long) > 0)
+            r_short = ds_rand._pick(12)
+            assert len(r_short) == 30 and np.all(np.diff(r_short) >= 0)
+        xr, yr = ds_rand[0]
+        assert xr.shape == (30, 1, 64, 64) and int(yr) == 0
+
+        del ds_full, ds_rand
+        gc.collect()
