@@ -30,6 +30,7 @@ def test_all_models_forward_backward():
         ("fastgl", (4, 8, 1, 64, 64), 1024),
         ("fastres", (4, 8, 1, 64, 64), 1024),
         ("fastmtpart", (4, 8, 1, 64, 64), 1024),
+        ("fastresmt", (4, 8, 1, 64, 64), 1024),
     ]
     for name, shape, fd in specs:
         m = build_model(name, num_classes=16, feat_dim=fd)

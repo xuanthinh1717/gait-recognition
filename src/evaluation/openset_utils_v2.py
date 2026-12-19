@@ -14,7 +14,7 @@ from src.models.cnn_lstm_v2 import CNNLSTM
 from src.models.resnet_hpp_v2 import ResGEIHPP, ResSeqHPP
 from src.models.deepgait_p3d_v2 import ResGEIPart, GaitBasePart, DeepGaitP3D
 from src.models.fast_gait_v2 import (FastSetHPP, FastMTHPP, FastMTPart, FastBiLSTMHPP,
-                                     FastPartAttnHPP, FastGLHPP, FastResHPP)
+                                     FastPartAttnHPP, FastGLHPP, FastResHPP, FastResMTHPP)
 from src.datasets.gait_dataset_v2 import GEIDataset, SeqDataset
 
 CONDS = ("nm", "bg", "cl")
@@ -23,14 +23,14 @@ DEFAULT_DROPOUT = {
     "geihpp": 0.2, "meanhpp": 0.2, "bilstmhpp": 0.2,
     "geipart": 0.2, "gaitbase": 0.2, "deepgaitp3d": 0.2,
     "fastset": 0.2, "fastmt": 0.2, "fastmtpart": 0.2, "fastbilstm": 0.2,
-    "fastpartattn": 0.2, "fastgl": 0.2, "fastres": 0.2,
+    "fastpartattn": 0.2, "fastgl": 0.2, "fastres": 0.2, "fastresmt": 0.2,
 }
 DEFAULT_FEAT_DIM = {
     "gei": 1024, "lstm": 256, "mean": 256,
     "geihpp": 1024, "meanhpp": 1024, "bilstmhpp": 1024,
     "geipart": 1024, "gaitbase": 1024, "deepgaitp3d": 1024,
     "fastset": 1024, "fastmt": 1024, "fastmtpart": 1024, "fastbilstm": 1024,
-    "fastpartattn": 1024, "fastgl": 1024, "fastres": 1024,
+    "fastpartattn": 1024, "fastgl": 1024, "fastres": 1024, "fastresmt": 1024,
 }
 
 
@@ -65,6 +65,8 @@ def build_model(name, num_classes, dropout=None, pool="mean", feat_dim=None, lst
         return FastGLHPP(num_classes=num_classes, feat_dim=feat_dim, dropout=dropout)
     if name == "fastres":
         return FastResHPP(num_classes=num_classes, feat_dim=feat_dim, dropout=dropout)
+    if name == "fastresmt":
+        return FastResMTHPP(num_classes=num_classes, feat_dim=feat_dim, dropout=dropout)
     return CNNLSTM(num_classes, temporal=name, feat_dim=feat_dim, dropout=dropout,
                    pool=pool, lstm_layers=lstm_layers)
 

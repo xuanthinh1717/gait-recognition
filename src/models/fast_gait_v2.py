@@ -403,3 +403,41 @@ class FastResHPP(nn.Module):
         emb = self.embed(x)
         logits = self.head(self.drop(emb))
         return (logits, emb) if return_embed else logits
+
+
+class FastResMTHPP(nn.Module):
+    """
+    --model fastresmt:
+        Ket hop diem manh nhat cua fastres (FastResBackbone 192 kenh, 32->16)
+        va fastmt (HorizontalMaxAvgPool(16) theo tung frame + MCM-1D k=3, k=5 + SetPool) -> Part-FC -> BNNeck.
+    """
+
+    def __init__(self, num_classes, feat_dim=1024, dropout=0.2):
+        super().__init__()
+        self.backbone = FastResBackbone(in_c=1)
+        self.hpp_pool = HorizontalMaxAvgPool(num_parts=16)
+        self.mcm_conv3 = nn.Conv1d(192, 192, kernel_size=3, padding=1, groups=8, bias=False)
+        self.mcm_bn3 = nn.BatchNorm1d(192)
+        self.mcm_conv5 = nn.Conv1d(192, 192, kernel_size=5, padding=2, groups=8, bias=False)
+        self.mcm_bn5 = nn.BatchNorm1d(192)
+        self.part_proj = PartProjector(192, num_parts=16, out_dim=feat_dim)
+        self.bn = nn.BatchNorm1d(feat_dim)
+        self.drop = nn.Dropout(dropout)
+        self.head = nn.Linear(feat_dim, num_classes)
+
+    def embed(self, x):
+        B, T = x.shape[:2]
+        f = self.backbone(x.flatten(0, 1))                  # (B*T, 192, 16, 16)
+        parts_seq = self.hpp_pool(f)                        # (B*T, 16, 192)
+        P = parts_seq.size(1)
+        p_t = parts_seq.view(B, T, P, 192).permute(0, 2, 3, 1).reshape(B * P, 192, T)
+        m3 = F.relu(self.mcm_bn3(self.mcm_conv3(p_t)))
+        m5 = F.relu(self.mcm_bn5(self.mcm_conv5(p_t)))
+        p_out = p_t + 0.5 * (m3 + m5)
+        parts = (0.5 * p_out.amax(dim=-1) + 0.5 * p_out.mean(dim=-1)).view(B, P, 192)
+        return self.bn(self.part_proj(parts))
+
+    def forward(self, x, return_embed=False):
+        emb = self.embed(x)
+        logits = self.head(self.drop(emb))
+        return (logits, emb) if return_embed else logits

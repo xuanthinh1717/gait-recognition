@@ -601,7 +601,7 @@ def main():
                     choices=["gei", "lstm", "mean", "geihpp", "meanhpp", "bilstmhpp",
                              "geipart", "gaitbase", "deepgaitp3d",
                              "fastset", "fastmt", "fastmtpart", "fastbilstm",
-                             "fastpartattn", "fastgl", "fastres"])
+                             "fastpartattn", "fastgl", "fastres", "fastresmt"])
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--epochs", type=int, default=50)
     ap.add_argument("--lr", type=float, default=1e-4)
