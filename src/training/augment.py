@@ -12,23 +12,26 @@ Cac che do preset (--aug):
     base : Spatial Affine nhe + Clip-Consistent Random Erasing (OpenGait / GaitBase)
     flip : base + Random Horizontal Flip
     coat     : base + Morphological Coat-Bulk Dilation/Erosion (GaitSSB, TPAMI 2023)
+    coatflip : coat + Random Horizontal Flip (kem dao nhan goc ang -> 180 - ang)
     full     : flip + coat (day du ca 4 phep khong gian)
     coatpart : coat + Random Torso Horizontal Band Drop (buoc model hoc dac trung chan/dau)
+    coatpartflip : coatpart + Random Horizontal Flip (kem dao nhan goc ang -> 180 - ang)
     fullpart : full + Random Torso Horizontal Band Drop
 """
 import math
 import torch
 import torch.nn.functional as F
 
-AUG_CHOICES = ("none", "base", "flip", "coat", "full", "coatpart", "fullpart")
+AUG_CHOICES = ("none", "base", "flip", "coat", "coatflip", "coatpartflip", "full", "coatpart", "fullpart")
 
 
-def _random_hflip(x_5d: torch.Tensor, p: float = 0.5) -> torch.Tensor:
+def _random_hflip(x_5d: torch.Tensor, p: float = 0.5, return_mask: bool = False):
     B = x_5d.size(0)
-    mask = torch.rand(B, 1, 1, 1, 1, device=x_5d.device) < p
-    if not mask.any():
-        return x_5d
-    return torch.where(mask, torch.flip(x_5d, dims=[-1]), x_5d)
+    mask_1d = torch.rand(B, device=x_5d.device) < p
+    if not mask_1d.any():
+        return (x_5d, mask_1d) if return_mask else x_5d
+    out = torch.where(mask_1d.view(B, 1, 1, 1, 1), torch.flip(x_5d, dims=[-1]), x_5d)
+    return (out, mask_1d) if return_mask else out
 
 
 def _random_affine(
@@ -208,13 +211,15 @@ def _random_torso_band_drop(
 
 
 @torch.no_grad()
-def augment_gait_batch(x: torch.Tensor, mode: str = "none") -> torch.Tensor:
+def augment_gait_batch(x: torch.Tensor, mode: str = "none", ang: torch.Tensor = None):
     """
     Ap dung Spatial Gait Augmentation tren batch tensor [0, 1].
     Ho tro 4D (B, C, H, W) va 5D (B, T, C, H, W).
+    Neu ang != None: dao nhan goc ang -> 180 - ang cho cac mau bi flip ngang (0..180)
+    va tra ve (out_x, ang_out); nguoc lai tra ve out_x de tuong thich nguoc 100%.
     """
     if mode == "none" or not mode:
-        return x
+        return (x, ang) if ang is not None else x
     if mode not in AUG_CHOICES:
         raise ValueError(f"Che do aug khong hop le: {mode!r}. Chon trong {AUG_CHOICES}")
 
@@ -226,16 +231,21 @@ def augment_gait_batch(x: torch.Tensor, mode: str = "none") -> torch.Tensor:
     else:
         raise ValueError(f"augment_gait_batch chi ho tro tensor 4D hoac 5D, nhan {tuple(x.shape)}")
 
-    if mode in ("flip", "full", "fullpart"):
-        x_5d = _random_hflip(x_5d, p=0.5)
-    if mode in ("base", "flip", "coat", "full", "coatpart", "fullpart"):
+    ang_out = ang
+    if mode in ("flip", "full", "fullpart", "coatflip", "coatpartflip"):
+        x_5d, flip_mask = _random_hflip(x_5d, p=0.5, return_mask=True)
+        if ang_out is not None and flip_mask.any():
+            valid_a = flip_mask & (ang_out >= 0) & (ang_out <= 180)
+            ang_out = torch.where(valid_a, 180 - ang_out, ang_out)
+    if mode in ("base", "flip", "coat", "coatflip", "coatpartflip", "full", "coatpart", "fullpart"):
         x_5d = _random_affine(x_5d, p=0.5, max_deg=6.0, scale_range=(0.92, 1.08), tx_px=4.0, ty_px=2.0)
-    if mode in ("coat", "full", "coatpart", "fullpart"):
+    if mode in ("coat", "coatflip", "coatpartflip", "full", "coatpart", "fullpart"):
         x_5d = _random_coat_morph(x_5d, p_dil=0.35, p_ero=0.10)
-    if mode in ("coatpart", "fullpart"):
+    if mode in ("coatpart", "coatpartflip", "fullpart"):
         x_5d = _random_torso_band_drop(x_5d, p=0.25)
-    if mode in ("base", "flip", "coat", "full", "coatpart", "fullpart"):
+    if mode in ("base", "flip", "coat", "coatflip", "coatpartflip", "full", "coatpart", "fullpart"):
         x_5d = _random_erasing(x_5d, p=0.5, area_range=(0.05, 0.25), ratio_range=(0.3, 3.3))
 
     x_5d = x_5d.clamp(0.0, 1.0)
-    return x_5d if is_seq else x_5d.squeeze(1)
+    out = x_5d if is_seq else x_5d.squeeze(1)
+    return (out, ang_out) if ang is not None else out

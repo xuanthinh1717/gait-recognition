@@ -14,7 +14,9 @@ from src.models.cnn_lstm_v2 import CNNLSTM
 from src.models.resnet_hpp_v2 import ResGEIHPP, ResSeqHPP
 from src.models.deepgait_p3d_v2 import ResGEIPart, GaitBasePart, DeepGaitP3D
 from src.models.fast_gait_v2 import (FastSetHPP, FastMTHPP, FastMTPart, FastBiLSTMHPP,
-                                     FastPartAttnHPP, FastGLHPP, FastResHPP, FastResMTHPP)
+                                     FastPartAttnHPP, FastGLHPP, FastResHPP, FastResMTHPP,
+                                     FastResMTPart, FastResMTDyHPP, DeepGaitL2HPP,
+                                     DeepGaitL2Part, DeepGaitL3HPP)
 from src.datasets.gait_dataset_v2 import GEIDataset, SeqDataset
 
 CONDS = ("nm", "bg", "cl")
@@ -24,6 +26,8 @@ DEFAULT_DROPOUT = {
     "geipart": 0.2, "gaitbase": 0.2, "deepgaitp3d": 0.2,
     "fastset": 0.2, "fastmt": 0.2, "fastmtpart": 0.2, "fastbilstm": 0.2,
     "fastpartattn": 0.2, "fastgl": 0.2, "fastres": 0.2, "fastresmt": 0.2,
+    "fastresmtpart": 0.2, "fastresmtdy": 0.2, "deepgaitl2": 0.3,
+    "deepgaitl2part": 0.3, "deepgaitl3": 0.35,
 }
 DEFAULT_FEAT_DIM = {
     "gei": 1024, "lstm": 256, "mean": 256,
@@ -31,7 +35,15 @@ DEFAULT_FEAT_DIM = {
     "geipart": 1024, "gaitbase": 1024, "deepgaitp3d": 1024,
     "fastset": 1024, "fastmt": 1024, "fastmtpart": 1024, "fastbilstm": 1024,
     "fastpartattn": 1024, "fastgl": 1024, "fastres": 1024, "fastresmt": 1024,
+    "fastresmtpart": 2048, "fastresmtdy": 1024, "deepgaitl2": 1024,
+    "deepgaitl2part": 2048, "deepgaitl3": 1024,
 }
+FLIP_AUG_MODES = ("flip", "coatflip", "coatpartflip", "full", "fullpart")
+
+
+def should_tta_flip(ckpt_args):
+    """Chi bat Horizontal Flip TTA cho model duoc train co Flip."""
+    return str((ckpt_args or {}).get("aug", "none")) in FLIP_AUG_MODES
 
 
 def build_model(name, num_classes, dropout=None, pool="mean", feat_dim=None, lstm_layers=1):
@@ -67,21 +79,32 @@ def build_model(name, num_classes, dropout=None, pool="mean", feat_dim=None, lst
         return FastResHPP(num_classes=num_classes, feat_dim=feat_dim, dropout=dropout)
     if name == "fastresmt":
         return FastResMTHPP(num_classes=num_classes, feat_dim=feat_dim, dropout=dropout)
+    if name == "fastresmtpart":
+        return FastResMTPart(num_classes=num_classes, feat_dim=feat_dim, dropout=dropout)
+    if name == "fastresmtdy":
+        return FastResMTDyHPP(num_classes=num_classes, feat_dim=feat_dim, dropout=dropout)
+    if name == "deepgaitl2":
+        return DeepGaitL2HPP(num_classes=num_classes, feat_dim=feat_dim, dropout=dropout)
+    if name == "deepgaitl2part":
+        return DeepGaitL2Part(num_classes=num_classes, feat_dim=feat_dim, dropout=dropout)
+    if name == "deepgaitl3":
+        return DeepGaitL3HPP(num_classes=num_classes, feat_dim=feat_dim, dropout=dropout)
     return CNNLSTM(num_classes, temporal=name, feat_dim=feat_dim, dropout=dropout,
                    pool=pool, lstm_layers=lstm_layers)
 
 
 def make_dataset(name, csv_file, frames_path, T, train, eval_sample="center",
                  ff_gei_m=0, eval_clips=1, return_uint8=False, aug_temporal=False,
-                 eval_trim=0.0, return_angle=False, train_sample="clip"):
+                 eval_trim=0.0, return_angle=False, train_sample="clip", return_cond=False):
     if name in ("gei", "geihpp", "geipart"):
         return GEIDataset(csv_file, frames_path=frames_path, return_uint8=return_uint8,
-                          return_angle=return_angle)
+                          return_angle=return_angle, return_cond=return_cond)
     return SeqDataset(csv_file, frames_path=frames_path, T=T, train=train,
                       eval_sample=eval_sample, ff_gei_m=ff_gei_m,
                       eval_clips=eval_clips, return_uint8=return_uint8,
                       aug_temporal=aug_temporal, eval_trim=eval_trim,
-                      return_angle=return_angle, train_sample=train_sample)
+                      return_angle=return_angle, train_sample=train_sample,
+                      return_cond=return_cond)
 
 
 def make_loader(dataset, batch_size, num_workers=0, pin_memory=False,
@@ -106,8 +129,10 @@ def to_float_input(x, device):
 
 @torch.no_grad()
 def extract_embeddings(model, dataset, device, batch_size=32, num_workers=0,
-                       loader=None, amp=False):
-    """Tra ve (N, D) theo dung thu tu dong cua dataset.df."""
+                       loader=None, amp=False, tta_flip=False):
+    """Tra ve (N, D) theo dung thu tu dong cua dataset.df.
+    Neu tta_flip=True: lay trung binh L2-normalized giua anh goc va anh lat ngang.
+    """
     net = model.module if hasattr(model, "module") else model
     net.eval()
     if loader is None:
@@ -116,16 +141,25 @@ def extract_embeddings(model, dataset, device, batch_size=32, num_workers=0,
     use_amp = amp and device.type == "cuda"
     amp_dtype = torch.bfloat16 if (use_amp and getattr(torch.version, "hip", None)) else torch.float16
     out = []
-    for x, _ in loader:
+    for batch in loader:
+        x = batch[0]
         with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
             if x.dim() == 6:  # Multi-clip averaging: (B, K, T, 1, S, S)
                 B, K = x.shape[:2]
                 xf = to_float_input(x.flatten(0, 1), device)
-                emb = net.embed(xf).float()
-                emb = F.normalize(emb, p=2, dim=1).view(B, K, -1).mean(dim=1).cpu()
+                emb = F.normalize(net.embed(xf).float(), p=2, dim=1)
+                if tta_flip:
+                    emb_f = F.normalize(net.embed(torch.flip(xf, dims=[-1])).float(), p=2, dim=1)
+                    emb = F.normalize(emb + emb_f, p=2, dim=1)
+                emb = emb.view(B, K, -1).mean(dim=1).cpu()
             else:
                 xf = to_float_input(x, device)
-                emb = net.embed(xf).float().cpu()
+                emb = net.embed(xf).float()
+                if tta_flip:
+                    emb_o = F.normalize(emb, p=2, dim=1)
+                    emb_f = F.normalize(net.embed(torch.flip(xf, dims=[-1])).float(), p=2, dim=1)
+                    emb = F.normalize(emb_o + emb_f, p=2, dim=1)
+                emb = emb.cpu()
         out.append(emb)
     return torch.cat(out).numpy()
 
@@ -134,7 +168,52 @@ def _l2norm(a):
     return a / np.clip(np.linalg.norm(a, axis=1, keepdims=True), 1e-12, None)
 
 
-def rank1_openset(g_df, g_emb, p_df, p_emb):
+def fit_train_postproc(train_emb, mode="center", reg=1e-2, alpha=0.5):
+    """Fit Centering / ZCA Power-Whitening thuan tren embedding tap Train (khong leak Test)."""
+    if mode == "none":
+        return {"mode": "none", "mu": None, "W": None}
+    X = _l2norm(np.asarray(train_emb, dtype=np.float64))
+    mu = X.mean(axis=0)
+    if mode == "center":
+        return {"mode": "center", "mu": mu.astype(np.float32), "W": None}
+    Xc = X - mu
+    cov = (Xc.T @ Xc) / max(1, len(Xc))
+    eigvals, eigvecs = np.linalg.eigh(cov)
+    inv_pow = (np.clip(eigvals, 0.0, None) + float(reg)) ** (-float(alpha))
+    W = (eigvecs * inv_pow[None, :]) @ eigvecs.T
+    return {"mode": "whiten", "mu": mu.astype(np.float32), "W": W.astype(np.float32)}
+
+
+def apply_postproc(emb, state):
+    """Ap dung trang thai post-processing da fit tren Train va chuan hoa L2 lai."""
+    X = _l2norm(np.asarray(emb, dtype=np.float32))
+    if state is None or state.get("mode", "none") == "none":
+        return X
+    X = X - state["mu"]
+    if state["mode"] == "whiten" and state.get("W") is not None:
+        X = X @ state["W"]
+    return _l2norm(X)
+
+
+def fit_train_hubness(train_emb, g_emb, mode="csls", k=10, temp=10.0):
+    """Uoc luong do hubness cua tung mau gallery thuan tren embedding tap Train (QB-Norm / CSLS-Train)."""
+    if mode is None or mode == "none":
+        return None
+    tr = _l2norm(np.asarray(train_emb, dtype=np.float32))
+    g = _l2norm(np.asarray(g_emb, dtype=np.float32))
+    S_tg = tr @ g.T  # (N_tr, N_g)
+    if mode == "csls":
+        kk = min(max(1, int(k)), S_tg.shape[0])
+        return np.partition(S_tg, S_tg.shape[0] - kk, axis=0)[-kk:].mean(axis=0).astype(np.float32)
+    if mode == "dis":
+        t = float(temp)
+        m = S_tg.max(axis=0)
+        pen = m + np.log(np.mean(np.exp((S_tg - m[None, :]) * t), axis=0) + 1e-12) / t
+        return pen.astype(np.float32)
+    raise ValueError(f"Unknown hubness mode: {mode}")
+
+
+def rank1_openset(g_df, g_emb, p_df, p_emb, hubness_pen=None, hub_alpha=0.5):
     """
     Rank-1 chuan gallery-probe, khoang cach cosine.
     Voi moi (dieu kien probe, goc probe): gallery = moi mau gallery o goc KHAC goc probe;
@@ -146,6 +225,7 @@ def rank1_openset(g_df, g_emb, p_df, p_emb):
         per_angle = {cond: {angle: acc}}
     """
     g, p = _l2norm(g_emb), _l2norm(p_emb)
+    pen = np.asarray(hubness_pen, dtype=np.float32) if hubness_pen is not None else None
     g_sub, g_ang = g_df["subject"].to_numpy(), g_df["angle"].to_numpy()
     p_sub, p_ang = p_df["subject"].to_numpy(), p_df["angle"].to_numpy()
     p_cond = p_df["cond"].to_numpy()
@@ -161,6 +241,8 @@ def rank1_openset(g_df, g_emb, p_df, p_emb):
             if not (g_ang != ang).any():            # khong con gallery nao khac goc
                 continue
             sim = p[idx] @ g.T
+            if pen is not None:
+                sim = sim - float(hub_alpha) * pen[None, :]
             sim[:, g_ang == ang] = -np.inf          # bo cung goc
             nn = sim.argmax(axis=1)
             res[int(ang)] = float((g_sub[nn] == p_sub[idx]).mean() * 100)
@@ -171,13 +253,14 @@ def rank1_openset(g_df, g_emb, p_df, p_emb):
     return per_cond, per_angle
 
 
-def rank1_pairwise_openset(g_df, g_emb, p_df, p_emb):
+def rank1_pairwise_openset(g_df, g_emb, p_df, p_emb, hubness_pen=None, hub_alpha=0.5):
     """
     Rank-1 chuan bai bao CASIA-B / OpenGait (Pairwise Cross-View, vd 11x10 = 110 cap goc).
     Voi moi (dieu kien probe, goc probe), danh gia RIENG RE voi tung goc gallery != goc probe,
     sau do lay trung binh cong qua cac goc gallery con lai roi trung binh qua tat ca goc probe.
     """
     g, p = _l2norm(g_emb), _l2norm(p_emb)
+    pen = np.asarray(hubness_pen, dtype=np.float32) if hubness_pen is not None else None
     g_sub, g_ang = g_df["subject"].to_numpy(), g_df["angle"].to_numpy()
     p_sub, p_ang = p_df["subject"].to_numpy(), p_df["angle"].to_numpy()
     p_cond = p_df["cond"].to_numpy()
@@ -196,7 +279,10 @@ def rank1_pairwise_openset(g_df, g_emb, p_df, p_emb):
             for ga, g_idx in g_idx_by_ang.items():
                 if ga == int(pa):
                     continue
-                nn = (p[p_idx] @ g[g_idx].T).argmax(axis=1)
+                sim = p[p_idx] @ g[g_idx].T
+                if pen is not None:
+                    sim = sim - float(hub_alpha) * pen[g_idx][None, :]
+                nn = sim.argmax(axis=1)
                 pair_accs.append(float((g_sub[g_idx[nn]] == p_sub[p_idx]).mean() * 100))
             if pair_accs:
                 res[int(pa)] = float(np.mean(pair_accs))

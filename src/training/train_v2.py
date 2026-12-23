@@ -55,8 +55,9 @@ from torch.utils.data import Sampler
 
 from src.evaluation.openset_utils_v2 import (DEFAULT_FEAT_DIM, build_model, extract_embeddings,
                                               make_dataset, make_loader, rank1_openset,
-                                              rank1_pairwise_openset, to_float_input)
+                                              rank1_pairwise_openset, should_tta_flip, to_float_input)
 from src.training.augment import AUG_CHOICES, augment_gait_batch
+from src.training.cautious import CautiousAdamW
 from src.training.sam import SAM, disable_running_stats, enable_running_stats
 from src.training.sophia import SophiaG
 
@@ -339,11 +340,453 @@ def batch_all_triplet_loss(emb, y, margin=0.2, ang=None, cross_view=False, sv_ne
         return losses.sum() / nonzero
 
 
-def compute_metric_loss(emb, y, args, ang=None):
+def compute_metric_loss_parts(feat_pre, y, args, ang=None):
+    """
+    Vectorized Part-Wise Metric Loss tren feat_pre (B, P, D) dung torch.bmm.
+    Khop toan hoc voi trung binh batch_hard_triplet_loss / batch_all_triplet_loss
+    tren tung dai ngang p=0..P-1, nhung nhanh hon dang ke va dung chung mask 1 lan.
+    """
+    if args.metric_loss == "supcon":
+        return torch.stack([supcon_loss(feat_pre[:, p], y) for p in range(feat_pre.size(1))]).mean()
+
+    B, P, _ = feat_pre.shape
+    margin = float(args.triplet_margin)
+    cv = bool(getattr(args, "cross_view_triplet", False))
+    sv_w = float(getattr(args, "same_view_neg_weight", 0.0)) if cv else 0.0
+
+    with torch.amp.autocast("cuda", enabled=False):
+        z = F.normalize(feat_pre.transpose(0, 1).float(), p=2, dim=-1)  # (P, B, D)
+        dist = (1.0 - torch.bmm(z, z.transpose(1, 2))).clamp(min=0.0)  # (P, B, B)
+
+        eye = torch.eye(B, dtype=torch.bool, device=y.device)
+        same = y.unsqueeze(0) == y.unsqueeze(1)
+        pos_mask = same & ~eye
+        neg_mask = ~same
+
+        if cv and ang is not None:
+            cv_pos = pos_mask & (ang.unsqueeze(0) != ang.unsqueeze(1))
+            has_cv = cv_pos.any(dim=1)
+            eff_pos = torch.where(has_cv.unsqueeze(1), cv_pos, pos_mask)
+            sv_neg = (neg_mask & (ang.unsqueeze(0) == ang.unsqueeze(1))) if sv_w > 0.0 else None
+        else:
+            eff_pos = pos_mask
+            sv_neg = None
+
+        if args.metric_loss == "triplet_all":
+            if not pos_mask.any() or not neg_mask.any():
+                return z.new_tensor(0.0)
+            valid = (eff_pos.unsqueeze(2) & neg_mask.unsqueeze(1)).unsqueeze(0)  # (1, B, B, B)
+            if sv_neg is not None:
+                w = (1.0 + sv_w * sv_neg.unsqueeze(1).float()).unsqueeze(0)      # (1, B, 1, B)
+                valid_w = valid.float() * w
+            else:
+                w = None
+                valid_w = valid.float()
+            chunk_p = P if B <= 48 else (4 if B <= 96 else 2)
+            part_losses = []
+            for p0 in range(0, P, chunk_p):
+                dc = dist[p0:p0 + chunk_p]                                       # (C, B, B)
+                diff = dc.unsqueeze(3) - dc.unsqueeze(2) + margin                # (C, B, B, B)
+                losses = F.relu(diff) * valid_w
+                if w is not None:
+                    nonzero = ((losses > 1e-6).float() * w).sum(dim=(1, 2, 3)).clamp(min=1.0)
+                else:
+                    nonzero = (losses > 1e-6).float().sum(dim=(1, 2, 3)).clamp(min=1.0)
+                part_losses.append(losses.sum(dim=(1, 2, 3)) / nonzero)
+            return torch.cat(part_losses, dim=0).mean()
+
+        # Batch-Hard Triplet (vectorized across all P parts)
+        if not pos_mask.any(dim=1).all() or not neg_mask.any(dim=1).all():
+            return z.new_tensor(0.0)
+        hard_pos = dist.masked_fill(~eff_pos.unsqueeze(0), -1e9).max(dim=2).values  # (P, B)
+        hard_neg = dist.masked_fill(~neg_mask.unsqueeze(0), 1e9).min(dim=2).values  # (P, B)
+        loss_global = F.relu(hard_pos - hard_neg + margin).mean(dim=1)              # (P,)
+        if sv_neg is not None:
+            has_sv = sv_neg.any(dim=1)
+            if has_sv.any():
+                hard_sv_neg = dist.masked_fill(~sv_neg.unsqueeze(0), 1e9).min(dim=2).values
+                loss_sv = F.relu(hard_pos - hard_sv_neg + margin)[:, has_sv].mean(dim=1)
+                return ((loss_global + sv_w * loss_sv) / (1.0 + sv_w)).mean()
+        return loss_global.mean()
+
+
+class ViewAwareXBM:
+    """
+    View-Aware Cross-Batch Memory (Wang et al., CVPR 2020 + view tags).
+    Ring buffer detached (emb, label, angle) de mo rong P_eff cho cross-view triplet / RTM
+    ma khong ton them VRAM batch size.
+    """
+
+    def __init__(self, max_size, feat_dim, device):
+        self.max_size = int(max_size)
+        self.feat_dim = int(feat_dim)
+        self.device = device
+        self.feats = torch.zeros(self.max_size, self.feat_dim, dtype=torch.float32, device=device)
+        self.labels = torch.full((self.max_size,), -1, dtype=torch.long, device=device)
+        self.angles = torch.full((self.max_size,), -1, dtype=torch.long, device=device)
+        self.ptr = 0
+        self.size = 0
+
+    @torch.no_grad()
+    def enqueue(self, emb, y, ang=None):
+        if self.max_size <= 0 or emb.size(0) == 0:
+            return
+        z = F.normalize(emb.detach().float(), p=2, dim=1)
+        B = z.size(0)
+        if B >= self.max_size:
+            self.feats.copy_(z[-self.max_size:])
+            self.labels.copy_(y.detach().long()[-self.max_size:])
+            if ang is not None:
+                self.angles.copy_(ang.detach().long()[-self.max_size:])
+            else:
+                self.angles.fill_(-1)
+            self.ptr = 0
+            self.size = self.max_size
+            return
+        end = self.ptr + B
+        if end <= self.max_size:
+            self.feats[self.ptr:end] = z
+            self.labels[self.ptr:end] = y.detach().long()
+            if ang is not None:
+                self.angles[self.ptr:end] = ang.detach().long()
+            else:
+                self.angles[self.ptr:end] = -1
+        else:
+            first = self.max_size - self.ptr
+            rem = B - first
+            self.feats[self.ptr:] = z[:first]
+            self.feats[:rem] = z[first:]
+            self.labels[self.ptr:] = y.detach().long()[:first]
+            self.labels[:rem] = y.detach().long()[first:]
+            if ang is not None:
+                ad = ang.detach().long()
+                self.angles[self.ptr:] = ad[:first]
+                self.angles[:rem] = ad[first:]
+            else:
+                self.angles[self.ptr:] = -1
+                self.angles[:rem] = -1
+        self.ptr = end % self.max_size
+        self.size = min(self.max_size, self.size + B)
+
+    def get(self):
+        if self.size <= 0:
+            return None
+        return (self.feats[:self.size], self.labels[:self.size], self.angles[:self.size])
+
+
+class CanonicalNMAligner:
+    """
+    Canonical NM->CL/BG Prototype Alignment:
+    Duy tri EMA prototype L2-normalized cho tung ID CHI TU MAU NM (chuan),
+    va keo cac mau non-NM (BG/CL) ve gan tam NM cua cung ID.
+    """
+
+    def __init__(self, num_classes, feat_dim, momentum=0.9, device="cpu"):
+        self.num_classes = int(num_classes)
+        self.momentum = float(momentum)
+        self.protos = torch.zeros(self.num_classes, int(feat_dim), dtype=torch.float32, device=device)
+        self.initialized = torch.zeros(self.num_classes, dtype=torch.bool, device=device)
+
+    @torch.no_grad()
+    def update(self, emb, y, is_nm):
+        if is_nm is None:
+            return
+        mask = is_nm.bool()
+        if not mask.any():
+            return
+        z_nm = F.normalize(emb.detach().float()[mask], p=2, dim=1)
+        y_nm = y.detach().long()[mask]
+        for cid in y_nm.unique():
+            c = int(cid.item())
+            if c < 0 or c >= self.num_classes:
+                continue
+            mean_v = F.normalize(z_nm[y_nm == cid].mean(dim=0, keepdim=True), p=2, dim=1).squeeze(0)
+            if not self.initialized[c]:
+                self.protos[c].copy_(mean_v)
+                self.initialized[c] = True
+            else:
+                blended = self.momentum * self.protos[c] + (1.0 - self.momentum) * mean_v
+                self.protos[c].copy_(F.normalize(blended.unsqueeze(0), p=2, dim=1).squeeze(0))
+
+    def loss(self, emb, y, is_nm):
+        if is_nm is None:
+            return emb.new_tensor(0.0, dtype=torch.float32)
+        valid_cls = (y >= 0) & (y < self.num_classes)
+        non_nm = (~is_nm.bool()) & valid_cls
+        if not non_nm.any():
+            return emb.new_tensor(0.0, dtype=torch.float32)
+        y_sub = y[non_nm]
+        has_p = self.initialized[y_sub]
+        if not has_p.any():
+            return emb.new_tensor(0.0, dtype=torch.float32)
+        with torch.amp.autocast("cuda", enabled=False):
+            z = F.normalize(emb.float()[non_nm][has_p], p=2, dim=1)
+            p = self.protos[y_sub[has_p]].detach()
+            return (1.0 - (z * p).sum(dim=1)).mean()
+
+
+class QualityMarginTracker:
+    """
+    QAGait Quality-Adaptive Margin (AAAI 2024):
+    Uoc luong chat luong mau bang chuan L2 feature norm (running EMA mu_p, sigma_p)
+    de co gian bien do goc ArcFace/SubArc dong theo tung mau.
+    """
+
+    def __init__(self, momentum=0.05):
+        self.momentum = float(momentum)
+        self.mu = None
+        self.var = None
+
+    @torch.no_grad()
+    def _update(self, norms):
+        bm = norms.mean().item()
+        bv = norms.var(unbiased=False).item() if norms.numel() > 1 else 1.0
+        if self.mu is None:
+            self.mu = bm
+            self.var = max(bv, 1e-4)
+        else:
+            m = self.momentum
+            self.mu = (1.0 - m) * self.mu + m * bm
+            self.var = max((1.0 - m) * self.var + m * bv, 1e-4)
+
+    def margins(self, emb, base_m, h=0.333, update_stats=True):
+        with torch.no_grad():
+            norms = emb.detach().float().norm(p=2, dim=1)
+            if update_stats or self.mu is None:
+                self._update(norms)
+            sigma = math.sqrt(self.var)
+            q = ((norms - self.mu) / (max(float(h), 1e-3) * sigma + 1e-6)).clamp(-1.0, 1.0)
+            return (float(base_m) * (1.0 + 0.5 * q)).clamp(min=0.0)
+
+
+class SWADAccumulator:
+    """
+    Stochastic Weight Averaging Densely (Cha et al., NeurIPS 2021).
+    Tich luy trung binh trong so tren CPU float32 trong vung phang val (convergence valley).
+    """
+
+    def __init__(self, start_epoch=0, patience=6, step_freq=10):
+        self.start_epoch = int(start_epoch)
+        self.patience = int(patience)
+        self.step_freq = max(1, int(step_freq))
+        self.best_val = -1e9
+        self.stale_epochs = 0
+        self.closed = False
+        self.step_counter = 0
+        # Snapshot dang tich luy hien tai
+        self.cur_sum = None
+        self.cur_n = 0
+        # Snapshot tot nhat (dong bang tai dinh valley truoc khi overfit)
+        self.best_sum = None
+        self.best_n = 0
+        self.best_val_epoch = 0
+
+    def _accumulate(self, model):
+        sd = model.state_dict()
+        if self.cur_sum is None:
+            self.cur_sum = {
+                k: v.detach().float().cpu().clone()
+                for k, v in sd.items() if v.dtype.is_floating_point
+            }
+            self.cur_n = 1
+        else:
+            for k, v in sd.items():
+                if v.dtype.is_floating_point:
+                    self.cur_sum[k].add_(v.detach().float().cpu())
+            self.cur_n += 1
+
+    def on_step(self, model, epoch):
+        if self.closed or epoch < self.start_epoch:
+            return
+        self.step_counter += 1
+        if self.step_counter % self.step_freq == 0:
+            self._accumulate(model)
+
+    def on_val(self, model, epoch, val_score):
+        if self.closed or epoch < self.start_epoch:
+            return
+        # Bao dam it nhat 1 lan snapshot o cuoi moi epoch trong vung active
+        if self.cur_n == 0:
+            self._accumulate(model)
+        if val_score > self.best_val:
+            self.best_val = float(val_score)
+            self.best_val_epoch = int(epoch)
+            self.stale_epochs = 0
+            self.best_sum = {k: v.clone() for k, v in self.cur_sum.items()}
+            self.best_n = self.cur_n
+        else:
+            self.stale_epochs += 1
+            if self.stale_epochs >= self.patience:
+                self.closed = True
+
+    def has_average(self):
+        return (self.best_n > 0) or (self.cur_n > 0)
+
+    def get_averaged_state(self, template_state):
+        src_sum = self.best_sum if self.best_n > 0 else self.cur_sum
+        src_n = self.best_n if self.best_n > 0 else self.cur_n
+        out = {}
+        for k, v in template_state.items():
+            if k in src_sum:
+                out[k] = (src_sum[k] / float(src_n)).to(dtype=v.dtype, device=v.device)
+            else:
+                out[k] = v.clone()
+        return out
+
+
+@torch.no_grad()
+def recompute_bn_stats(model, loader, device, max_batches=200):
+    """Tinh lai chinh xac running_mean/var cho moi BatchNorm bang cumulative moving average."""
+    bns = []
+    for m in model.modules():
+        if isinstance(m, torch.nn.modules.batchnorm._BatchNorm):
+            bns.append((m, m.momentum))
+            m.reset_running_stats()
+            m.momentum = None
+    if not bns:
+        return
+    was_training = model.training
+    model.train()
+    for i, batch in enumerate(loader):
+        if i >= max_batches:
+            break
+        x = to_float_input(batch[0], device)
+        model(x)
+    for m, mom in bns:
+        m.momentum = mom
+    if not was_training:
+        model.eval()
+
+
+def compute_rtm_loss(emb, y, ang=None, bank=None, beta=10.0):
+    """
+    Re-weighting / Tail Margin Imposter Loss (lay cam hung tu Open-Set Biometrics RTM, ECCV 2024):
+    Tap trung phat duoi tren cua cac negative kho nhat (uu tien cung goc nhin) qua softmax(beta * sim).
+    """
+    with torch.amp.autocast("cuda", enabled=False):
+        z_q = F.normalize(emb.float(), p=2, dim=1)
+        if bank is not None:
+            zb, yb, ab = bank
+            z_all = torch.cat([z_q, zb], dim=0)
+            y_all = torch.cat([y, yb], dim=0)
+            ang_all = torch.cat([ang, ab], dim=0) if (ang is not None and ab is not None) else None
+        else:
+            z_all, y_all, ang_all = z_q, y, ang
+        sim = z_q @ z_all.T
+        neg_mask = y.unsqueeze(1) != y_all.unsqueeze(0)
+        if ang is not None and ang_all is not None:
+            sv_neg = neg_mask & (ang.unsqueeze(1) == ang_all.unsqueeze(0))
+            has_sv = sv_neg.any(dim=1)
+            eff_neg = torch.where(has_sv.unsqueeze(1), sv_neg, neg_mask)
+        else:
+            eff_neg = neg_mask
+        has_any = eff_neg.any(dim=1)
+        if not has_any.any():
+            return z_q.new_tensor(0.0)
+        logits = (float(beta) * sim).masked_fill(~eff_neg, -1e4)
+        w = torch.softmax(logits, dim=1) * eff_neg.float()
+        w = w / w.sum(dim=1, keepdim=True).clamp(min=1e-6)
+        return (w * sim).sum(dim=1)[has_any].mean()
+
+
+def compute_opl_loss(emb, y, gamma=0.5):
+    """Orthogonal Projection Loss (Ranasinghe et al., ICCV 2021)."""
+    with torch.amp.autocast("cuda", enabled=False):
+        z = F.normalize(emb.float(), p=2, dim=1)
+        sim = z @ z.T
+        eye = torch.eye(y.size(0), dtype=torch.bool, device=y.device)
+        same = y.unsqueeze(0) == y.unsqueeze(1)
+        pos_mask = same & ~eye
+        neg_mask = ~same
+        s_pos = sim[pos_mask].mean() if pos_mask.any() else z.new_tensor(1.0)
+        d_neg = sim[neg_mask].abs().mean() if neg_mask.any() else z.new_tensor(0.0)
+        return (1.0 - s_pos) + float(gamma) * d_neg
+
+
+def compute_koleo_loss(emb, y, eps=1e-4):
+    """Class-aware KoLeo Regularizer (DINOv2, TMLR 2024): day khoang cach toi mau khac ID gan nhat."""
+    with torch.amp.autocast("cuda", enabled=False):
+        z = F.normalize(emb.float(), p=2, dim=1)
+        d = torch.cdist(z, z, p=2)
+        same = y.unsqueeze(0) == y.unsqueeze(1)
+        neg_mask = ~same
+        has_neg = neg_mask.any(dim=1)
+        if not has_neg.any():
+            return z.new_tensor(0.0)
+        d_min = d.masked_fill(same, 1e9).min(dim=1).values[has_neg]
+        return -torch.log(d_min + float(eps)).mean()
+
+
+def _triplet_with_bank(emb, y, margin, ang, cross_view, sv_neg_weight, bank, mode="triplet"):
+    with torch.amp.autocast("cuda", enabled=False):
+        z_q = F.normalize(emb.float(), p=2, dim=1)
+        zb, yb, ab = bank
+        B = z_q.size(0)
+        z_all = torch.cat([z_q, zb], dim=0)
+        y_all = torch.cat([y, yb], dim=0)
+        ang_all = torch.cat([ang, ab], dim=0) if (ang is not None and ab is not None) else None
+        G = z_all.size(0)
+
+        dist = (1.0 - z_q @ z_all.T).clamp(min=0.0)  # (B, G)
+        self_mask = torch.zeros(B, G, dtype=torch.bool, device=y.device)
+        self_mask[:, :B] = torch.eye(B, dtype=torch.bool, device=y.device)
+        same = y.unsqueeze(1) == y_all.unsqueeze(0)
+        pos_mask = same & ~self_mask
+        neg_mask = ~same
+
+        if not pos_mask.any(dim=1).all() or not neg_mask.any(dim=1).all():
+            return z_q.new_tensor(0.0)
+
+        if cross_view and ang is not None and ang_all is not None:
+            cv_pos = pos_mask & (ang.unsqueeze(1) != ang_all.unsqueeze(0))
+            has_cv = cv_pos.any(dim=1)
+            eff_pos = torch.where(has_cv.unsqueeze(1), cv_pos, pos_mask)
+            sv_neg = (neg_mask & (ang.unsqueeze(1) == ang_all.unsqueeze(0))) if sv_neg_weight > 0.0 else None
+        else:
+            eff_pos = pos_mask
+            sv_neg = None
+
+        if mode == "triplet_all":
+            chunk_b = 8 if G > 512 else 16
+            loss_num = z_q.new_tensor(0.0)
+            loss_den = z_q.new_tensor(0.0)
+            for i0 in range(0, B, chunk_b):
+                i1 = min(B, i0 + chunk_b)
+                dc = dist[i0:i1]                              # (C, G)
+                ep = eff_pos[i0:i1]                           # (C, G)
+                nm = neg_mask[i0:i1]                          # (C, G)
+                diff = dc.unsqueeze(2) - dc.unsqueeze(1) + margin  # (C, G, G)
+                valid = ep.unsqueeze(2) & nm.unsqueeze(1)
+                if sv_neg is not None:
+                    w = 1.0 + sv_neg_weight * sv_neg[i0:i1].unsqueeze(1).float()
+                    losses = F.relu(diff) * valid.float() * w
+                    loss_num = loss_num + losses.sum()
+                    loss_den = loss_den + ((losses > 1e-6).float() * w).sum()
+                else:
+                    losses = F.relu(diff) * valid.float()
+                    loss_num = loss_num + losses.sum()
+                    loss_den = loss_den + (losses > 1e-6).float().sum()
+            return loss_num / loss_den.clamp(min=1.0)
+
+        hard_pos = dist.masked_fill(~eff_pos, -1e9).max(dim=1).values
+        hard_neg = dist.masked_fill(~neg_mask, 1e9).min(dim=1).values
+        loss_global = F.relu(hard_pos - hard_neg + margin).mean()
+        if sv_neg is not None:
+            has_sv = sv_neg.any(dim=1)
+            if has_sv.any():
+                hard_sv_neg = dist.masked_fill(~sv_neg, 1e9).min(dim=1).values
+                loss_sv = F.relu(hard_pos - hard_sv_neg + margin)[has_sv].mean()
+                return (loss_global + sv_neg_weight * loss_sv) / (1.0 + sv_neg_weight)
+        return loss_global
+
+
+def compute_metric_loss(emb, y, args, ang=None, bank=None):
     if args.metric_loss == "supcon":
         return supcon_loss(emb, y)
     cv = bool(getattr(args, "cross_view_triplet", False))
     sv_w = float(getattr(args, "same_view_neg_weight", 0.0)) if cv else 0.0
+    if bank is not None:
+        return _triplet_with_bank(emb, y, args.triplet_margin, ang, cv, sv_w, bank, mode=args.metric_loss)
     if args.metric_loss == "triplet_all":
         return batch_all_triplet_loss(emb, y, margin=args.triplet_margin,
                                       ang=ang, cross_view=cv, sv_neg_weight=sv_w)
@@ -375,14 +818,10 @@ def supcon_loss(emb, y, temperature=0.1):
         return -mean_log_prob_pos.mean()
 
 
-def arcface_logits(emb, weight, y, s=30.0, m=0.35, k=1, return_clean=False):
+def arcface_logits(emb, weight, y, s=30.0, m=0.35, k=1, return_clean=False, margin_override=None):
     """
     ArcFace / Sub-Center ArcFace (Deng et al., CVPR 2019 / 2020).
-    Chuan hoa L2 ca embedding va trong so lop W, sau do cong bien do goc m (radian)
-    vao goc cua lop nhan dung y: cos(theta_y + m), roi nhan voi ban kinh mat cau s.
-    Neu k > 1 (Sub-Center ArcFace): moi lop co k tam con, lay tam con co cosine lon nhat.
-    Neu return_clean=True: tra ve (logits_co_margin, clean_cosine_logits) de tinh train_acc
-    trung thuc tren mat cau ma khong bi bien do m lamlech nguong decay_acc.
+    Ho tro margin_override (tensor shape (B,)) cho QAGait QACE dynamic margin.
     """
     with torch.amp.autocast("cuda", enabled=False):
         x_norm = F.normalize(emb.float(), p=2, dim=1)
@@ -393,13 +832,20 @@ def arcface_logits(emb, weight, y, s=30.0, m=0.35, k=1, return_clean=False):
         cosine = cosine.clamp(-1.0 + 1e-7, 1.0 - 1e-7)
         clean_logits = cosine * s
 
-        if m == 0.0:
+        if margin_override is None and m == 0.0:
             return (clean_logits, clean_logits) if return_clean else clean_logits
 
-        cos_m = math.cos(m)
-        sin_m = math.sin(m)
-        th = math.cos(math.pi - m)
-        mm = math.sin(math.pi - m) * m
+        if margin_override is not None:
+            m_vec = margin_override.float().view(-1, 1).clamp(min=0.0, max=1.5)
+            cos_m = torch.cos(m_vec)
+            sin_m = torch.sin(m_vec)
+            th = torch.cos(math.pi - m_vec)
+            mm = torch.sin(math.pi - m_vec) * m_vec
+        else:
+            cos_m = math.cos(m)
+            sin_m = math.sin(m)
+            th = math.cos(math.pi - m)
+            mm = math.sin(math.pi - m) * m
 
         sine = torch.sqrt((1.0 - cosine * cosine).clamp(min=1e-12))
         phi = cosine * cos_m - sine * sin_m
@@ -498,10 +944,61 @@ def grad_reverse(x, lambd=1.0):
     return _GradReverse.apply(x, lambd)
 
 
+def _apply_logit_norm(logits, tau):
+    lf = logits.float()
+    return lf / (lf.norm(p=2, dim=-1, keepdim=True).clamp(min=1e-6) * float(tau))
+
+
+def load_frozen_teachers(paths, device):
+    """Nap danh sach teacher checkpoints da dong bang de chung cat Relational KD."""
+    teachers = []
+    for p in paths:
+        ck = torch.load(p, map_location=device)
+        a = ck["args"]
+        hc = ck["num_classes"] * a.get("arcface_k", 1) if a.get("arcface") else ck["num_classes"]
+        m = build_model(
+            a["model"], hc, a["dropout"],
+            pool=a.get("emb_pool", "mean"),
+            feat_dim=a.get("feat_dim", None),
+            lstm_layers=a.get("lstm_layers", 1),
+        ).to(device)
+        m.load_state_dict(ck["model"])
+        m.eval()
+        for param in m.parameters():
+            param.requires_grad_(False)
+        teachers.append((m, should_tta_flip(a)))
+    return teachers
+
+
+def compute_rkd_loss(student_emb, teacher_emb):
+    """
+    Relational Cosine Similarity Distillation (Park et al., CVPR 2019 adapted):
+    Ep ma tran tuong dong cap (off-diagonal) cua Student khop voi Teacher/Ensemble
+    (khong phu thuoc so chieu embedding giua Student va Teacher).
+    """
+    with torch.amp.autocast("cuda", enabled=False):
+        zs = F.normalize(student_emb.float(), p=2, dim=1)
+        zt = F.normalize(teacher_emb.detach().float(), p=2, dim=1)
+        B = zs.size(0)
+        if B < 2:
+            return zs.new_tensor(0.0)
+        mask = ~torch.eye(B, dtype=torch.bool, device=zs.device)
+        s_sim = (zs @ zs.T)[mask]
+        t_sim = (zt @ zt.T)[mask]
+        return F.mse_loss(s_sim, t_sim)
+
+
 def compute_batch_loss(model, x, y, criterion, args, active_arcface=None, cur_m=None,
-                       ang=None, view_head=None, view_targets=None, grl_lambda=0.0):
+                       ang=None, view_head=None, view_targets=None, grl_lambda=0.0,
+                       bank=None, is_nm=None, canon_aligner=None, qace_tracker=None,
+                       update_qace=True, teacher_emb=None):
     use_arcface = args.arcface if active_arcface is None else active_arcface
     m_val = (args.arcface_m if cur_m is None else cur_m) if use_arcface else 0.0
+    ln_tau = float(getattr(args, "logit_norm_tau", 0.0))
+    use_qace = bool(getattr(args, "qace", False)) and (qace_tracker is not None)
+    qace_h = float(getattr(args, "qace_h", 0.333))
+    qace_base_m = float(getattr(args, "qace_m", 0.0))
+    eff_qace_m = qace_base_m if qace_base_m > 0.0 else m_val
 
     if hasattr(model, "forward_parts"):
         part_logits, feat_pre, feat_post = model.forward_parts(x)  # (B, P, C*K), (B, P, D), (B, P, D)
@@ -509,14 +1006,19 @@ def compute_batch_loss(model, x, y, criterion, args, active_arcface=None, cur_m=
         out_lin_parts = part_logits
         if args.arcface and args.arcface_k > 1:
             out_lin_parts = out_lin_parts.view(B, P, -1, args.arcface_k).max(dim=-1).values
-        loss_lin = criterion(out_lin_parts.reshape(B * P, -1).float(), y.repeat_interleave(P))
+        lin_flat = out_lin_parts.reshape(B * P, -1).float()
+        if ln_tau > 0.0 and not args.arcface:
+            lin_flat = _apply_logit_norm(lin_flat, ln_tau)
+        loss_lin = criterion(lin_flat, y.repeat_interleave(P))
 
         if args.arcface and (args.switch_arcface_acc > 0 or args.arcface_warmup > 0):
             if use_arcface and m_val > 0.0:
                 arc_losses = [
                     criterion(arcface_logits(
                         feat_post[:, p], model.part_neck.part_head_weight(p), y,
-                        s=args.arcface_s, m=m_val, k=args.arcface_k, return_clean=False
+                        s=args.arcface_s, m=m_val, k=args.arcface_k, return_clean=False,
+                        margin_override=(qace_tracker.margins(feat_post[:, p], eff_qace_m, h=qace_h, update_stats=(update_qace and p == 0))
+                                         if use_qace else None),
                     ), y)
                     for p in range(P)
                 ]
@@ -530,9 +1032,12 @@ def compute_batch_loss(model, x, y, criterion, args, active_arcface=None, cur_m=
         elif use_arcface:
             arc_losses, clean_parts = [], []
             for p in range(P):
+                m_ov = (qace_tracker.margins(feat_post[:, p], eff_qace_m, h=qace_h, update_stats=(update_qace and p == 0))
+                        if (use_qace and eff_qace_m > 0.0) else None)
                 la, ca = arcface_logits(
                     feat_post[:, p], model.part_neck.part_head_weight(p), y,
-                    s=args.arcface_s, m=m_val, k=args.arcface_k, return_clean=True
+                    s=args.arcface_s, m=m_val, k=args.arcface_k, return_clean=True,
+                    margin_override=m_ov,
                 )
                 arc_losses.append(criterion(la, y))
                 clean_parts.append(ca)
@@ -544,11 +1049,21 @@ def compute_batch_loss(model, x, y, criterion, args, active_arcface=None, cur_m=
 
         emb = model.part_neck.embed_from_post(feat_post)
         if args.triplet_weight > 0:
-            m_loss = torch.stack([compute_metric_loss(feat_pre[:, p], y, args, ang=ang) for p in range(P)]).mean()
+            m_loss = compute_metric_loss_parts(feat_pre, y, args, ang=ang)
             loss = loss + args.triplet_weight * m_loss
+        if getattr(args, "rtm_weight", 0.0) > 0.0:
+            loss = loss + args.rtm_weight * compute_rtm_loss(emb, y, ang=ang, bank=bank, beta=args.rtm_beta)
+        if getattr(args, "opl_weight", 0.0) > 0.0:
+            loss = loss + args.opl_weight * compute_opl_loss(emb, y, gamma=args.opl_gamma)
+        if getattr(args, "koleo_weight", 0.0) > 0.0:
+            loss = loss + args.koleo_weight * compute_koleo_loss(emb, y)
+        if getattr(args, "canon_weight", 0.0) > 0.0 and canon_aligner is not None and is_nm is not None:
+            loss = loss + args.canon_weight * canon_aligner.loss(emb, y, is_nm)
         if view_head is not None and view_targets is not None and grl_lambda > 0.0:
             v_feat = grad_reverse(F.normalize(emb.float(), p=2, dim=1), grl_lambda)
             loss = loss + F.cross_entropy(view_head(v_feat).float(), view_targets)
+        if teacher_emb is not None and getattr(args, "kd_weight", 0.0) > 0.0:
+            loss = loss + float(args.kd_weight) * compute_rkd_loss(emb, teacher_emb)
         return loss, out, emb
 
     if args.incremental_loss:
@@ -558,16 +1073,17 @@ def compute_batch_loss(model, x, y, criterion, args, active_arcface=None, cur_m=
             arcface_m=m_val, arcface_k=args.arcface_k,
         )
     elif args.arcface and (args.switch_arcface_acc > 0 or args.arcface_warmup > 0):
-        # Smooth Sub-Center Curriculum: Giu nhánh Linear Sub-Center (co Dropout + tu do norm)
-        # va pha tron muot voi nhánh Angular Margin ArcFace sau khi switch de khong bi soc hinh hoc hay overfit.
         out_lin, emb = model(x, return_embed=True)
         if args.arcface_k > 1:
             out_lin = out_lin.view(out_lin.size(0), -1, args.arcface_k).max(dim=2).values
         loss_lin = criterion(out_lin.float(), y)
         if use_arcface and m_val > 0.0:
+            m_ov = (qace_tracker.margins(emb, eff_qace_m, h=qace_h, update_stats=update_qace)
+                    if use_qace else None)
             logits_arc = arcface_logits(
                 emb, model.head.weight, y,
-                s=args.arcface_s, m=m_val, k=args.arcface_k, return_clean=False
+                s=args.arcface_s, m=m_val, k=args.arcface_k, return_clean=False,
+                margin_override=m_ov,
             )
             loss_arc = criterion(logits_arc, y)
             prog = min(1.0, m_val / max(args.arcface_m, 1e-6))
@@ -578,20 +1094,33 @@ def compute_batch_loss(model, x, y, criterion, args, active_arcface=None, cur_m=
         out = out_lin
     elif use_arcface:
         emb = model.embed(x)
+        m_ov = (qace_tracker.margins(emb, eff_qace_m, h=qace_h, update_stats=update_qace)
+                if (use_qace and eff_qace_m > 0.0) else None)
         logits, clean_out = arcface_logits(
             emb, model.head.weight, y,
-            s=args.arcface_s, m=m_val, k=args.arcface_k, return_clean=True
+            s=args.arcface_s, m=m_val, k=args.arcface_k, return_clean=True,
+            margin_override=m_ov,
         )
         loss = criterion(logits, y)
         out = clean_out
     else:
         out, emb = model(x, return_embed=True)
-        loss = criterion(out.float(), y)
+        loss = criterion(_apply_logit_norm(out, ln_tau) if ln_tau > 0.0 else out.float(), y)
     if args.triplet_weight > 0:
-        loss = loss + args.triplet_weight * compute_metric_loss(emb, y, args, ang=ang)
+        loss = loss + args.triplet_weight * compute_metric_loss(emb, y, args, ang=ang, bank=bank)
+    if getattr(args, "rtm_weight", 0.0) > 0.0:
+        loss = loss + args.rtm_weight * compute_rtm_loss(emb, y, ang=ang, bank=bank, beta=args.rtm_beta)
+    if getattr(args, "opl_weight", 0.0) > 0.0:
+        loss = loss + args.opl_weight * compute_opl_loss(emb, y, gamma=args.opl_gamma)
+    if getattr(args, "koleo_weight", 0.0) > 0.0:
+        loss = loss + args.koleo_weight * compute_koleo_loss(emb, y)
+    if getattr(args, "canon_weight", 0.0) > 0.0 and canon_aligner is not None and is_nm is not None:
+        loss = loss + args.canon_weight * canon_aligner.loss(emb, y, is_nm)
     if view_head is not None and view_targets is not None and grl_lambda > 0.0:
         v_feat = grad_reverse(F.normalize(emb.float(), p=2, dim=1), grl_lambda)
         loss = loss + F.cross_entropy(view_head(v_feat).float(), view_targets)
+    if teacher_emb is not None and getattr(args, "kd_weight", 0.0) > 0.0:
+        loss = loss + float(args.kd_weight) * compute_rkd_loss(emb, teacher_emb)
     return loss, out, emb
 
 
@@ -601,7 +1130,8 @@ def main():
                     choices=["gei", "lstm", "mean", "geihpp", "meanhpp", "bilstmhpp",
                              "geipart", "gaitbase", "deepgaitp3d",
                              "fastset", "fastmt", "fastmtpart", "fastbilstm",
-                             "fastpartattn", "fastgl", "fastres", "fastresmt"])
+                             "fastpartattn", "fastgl", "fastres", "fastresmt", "fastresmtpart",
+                             "fastresmtdy", "deepgaitl2", "deepgaitl2part", "deepgaitl3"])
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--epochs", type=int, default=50)
     ap.add_argument("--lr", type=float, default=1e-4)
@@ -700,7 +1230,52 @@ def main():
                     help="(chi lstm/mean) bat temporal speed resampling [0.85x..1.15x] khi train")
     ap.add_argument("--train_sample", default="clip", choices=["clip", "full", "random"],
                     help="(chi chuoi T-frame) clip: 1 doan lien tiep; full: phan tang toan bo video; random: ngau nhien sap xep")
+    # ---- cac huong nghien cuu moi (Giai doan 2, mac dinh tat 100%) ----
+    ap.add_argument("--friendly_sam", action="store_true",
+                    help="bat Friendly-SAM/ASAM (CVPR 2024): loc thanh phan gradient xung dot bang grad EMA")
+    ap.add_argument("--friendly_lambda", type=float, default=0.9)
+    ap.add_argument("--friendly_sigma", type=float, default=1.0)
+    ap.add_argument("--swad", action="store_true",
+                    help="bat SWAD (NeurIPS 2021): tich luy trung binh trong so day dac trong vung hoi tu val")
+    ap.add_argument("--swad_start_epoch", type=int, default=0,
+                    help="epoch bat dau SWAD (0 = tu min_save_epoch)")
+    ap.add_argument("--swad_patience", type=int, default=6)
+    ap.add_argument("--swad_step_freq", type=int, default=10)
+    ap.add_argument("--xbm_size", type=int, default=0,
+                    help="kich thuoc bo nho View-Aware XBM (CVPR 2020), vd 512/1024 (0 = tat)")
+    ap.add_argument("--xbm_start_epoch", type=int, default=15)
+    ap.add_argument("--rtm_weight", type=float, default=0.0,
+                    help="trong so RTM tail-imposter loss (ECCV 2024, 0 = tat)")
+    ap.add_argument("--rtm_beta", type=float, default=10.0)
+    ap.add_argument("--opl_weight", type=float, default=0.0,
+                    help="trong so Orthogonal Projection Loss (ICCV 2021, 0 = tat)")
+    ap.add_argument("--opl_gamma", type=float, default=0.5)
+    ap.add_argument("--koleo_weight", type=float, default=0.0,
+                    help="trong so Class-aware KoLeo regularizer (DINOv2 TMLR 2024, 0 = tat)")
+    ap.add_argument("--canon_weight", type=float, default=0.0,
+                    help="trong so Canonical NM->CL/BG Prototype Alignment (0 = tat)")
+    ap.add_argument("--canon_momentum", type=float, default=0.9)
+    ap.add_argument("--logit_norm_tau", type=float, default=0.0,
+                    help="nhiet do LogitNorm (ICML 2022) khi khong dung ArcFace (vd 0.07; 0 = tat)")
+    ap.add_argument("--qace", action="store_true",
+                    help="bat QAGait Quality-Adaptive Margin (AAAI 2024) cho ArcFace/SubArc")
+    ap.add_argument("--qace_m", type=float, default=0.0,
+                    help="margin co so rieng cho QACE (0 = dung --arcface_m)")
+    ap.add_argument("--qace_h", type=float, default=0.333)
+    # ---- model nang & tang toc / chung cat (mac dinh tat 100%) ----
+    ap.add_argument("--grad_ckpt", action="store_true",
+                    help="bat gradient checkpointing cho deepgaitl2 / deepgaitl2part / deepgaitl3 de giam VRAM")
+    ap.add_argument("--cautious", action="store_true",
+                    help="dung CautiousAdamW (ICLR 2026) lam base optimizer cho adam/sam/asam")
+    ap.add_argument("--sam_every", type=int, default=1,
+                    help="Periodic-SAM/ASAM: chi chay 2 buoc SAM moi N batch (mac dinh 1; vd 2 nhanh hon ~30-35%%)")
+    ap.add_argument("--teacher_ckpts", nargs="+", default=None,
+                    help="danh sach checkpoint Teacher cho Relational KD (ho tro 1 hoac nhieu teacher)")
+    ap.add_argument("--kd_weight", type=float, default=0.0,
+                    help="trong so Relational Cosine Similarity KD (CVPR 2019, 0 = tat)")
     args = ap.parse_args()
+    if args.sam_every < 1:
+        sys.exit("--sam_every phai >= 1.")
 
     if args.tag and not re.fullmatch(r"[A-Za-z0-9]+", args.tag):
         sys.exit("--tag chi gom chu va so (khong dau gach).")
@@ -753,16 +1328,24 @@ def main():
                                  "arcface", "arcface_s", "arcface_m", "arcface_k",
                                  "switch_arcface_acc", "arcface_warmup", "arcface_weight",
                                  "sophia_k", "sophia_ef", "ema_decay", "min_save_epoch",
-                                 "val_every", "amp", "amp_dtype", "aug", "aug_temporal", "train_sample")})
+                                 "val_every", "amp", "amp_dtype", "aug", "aug_temporal", "train_sample",
+                                 "friendly_sam", "friendly_lambda", "friendly_sigma",
+                                 "swad", "swad_start_epoch", "swad_patience", "swad_step_freq",
+                                 "xbm_size", "xbm_start_epoch", "rtm_weight", "rtm_beta",
+                                 "opl_weight", "opl_gamma", "koleo_weight",
+                                 "canon_weight", "canon_momentum",
+                                 "logit_norm_tau", "qace", "qace_m", "qace_h")})
 
     sp = args.splits
     num_classes = json.load(open(os.path.join(sp, "split_info.json")))["num_train_classes"]
     print("num_classes:", num_classes)
 
+    need_angle = bool(args.cross_view_triplet or args.grl_weight > 0.0 or args.xbm_size > 0 or args.rtm_weight > 0.0)
+    need_cond = bool(args.canon_weight > 0.0)
     train_ds = make_dataset(args.model, f"{sp}/train.csv", args.frames, args.T, train=True,
                             eval_sample=args.eval_sample, ff_gei_m=args.ff_gei_m,
                             return_uint8=True, aug_temporal=args.aug_temporal,
-                            return_angle=bool(args.cross_view_triplet or args.grl_weight > 0.0),
+                            return_angle=need_angle, return_cond=need_cond,
                             train_sample=args.train_sample)
     val_g = make_dataset(args.model, f"{sp}/val_gallery.csv", args.frames, args.T, train=False,
                          eval_sample=args.eval_sample, ff_gei_m=args.ff_gei_m, return_uint8=True)
@@ -798,6 +1381,13 @@ def main():
     head_classes = num_classes * args.arcface_k if args.arcface else num_classes
     model = build_model(args.model, head_classes, args.dropout, args.emb_pool,
                         feat_dim=args.feat_dim, lstm_layers=args.lstm_layers).to(device)
+    if args.grad_ckpt and hasattr(model, "set_grad_ckpt"):
+        model.set_grad_ckpt(True)
+        print("Gradient checkpointing: ON")
+    teachers = []
+    if args.teacher_ckpts and args.kd_weight > 0.0:
+        teachers = load_frozen_teachers(args.teacher_ckpts, device)
+        print(f"Relational KD: loaded {len(teachers)} frozen teacher(s), kd_weight={args.kd_weight}")
     if args.arcface and args.switch_arcface_acc == 0.0 and args.arcface_warmup == 0.0:
         if hasattr(model, "forward_parts"):
             model.part_neck.part_bias.requires_grad_(False)
@@ -826,12 +1416,20 @@ def main():
 
     train_params = list(model.parameters()) + (list(view_head.parameters()) if view_head is not None else [])
     criterion = nn.CrossEntropyLoss(label_smoothing=args.label_smoothing)
-    base_opt_cls = optim.AdamW if args.weight_decay > 0 else optim.Adam
-    opt_kwargs = {"lr": args.lr, "weight_decay": args.weight_decay} if args.weight_decay > 0 else {"lr": args.lr}
+    if args.cautious:
+        base_opt_cls = CautiousAdamW
+        opt_kwargs = {"lr": args.lr, "weight_decay": args.weight_decay}
+    else:
+        base_opt_cls = optim.AdamW if args.weight_decay > 0 else optim.Adam
+        opt_kwargs = {"lr": args.lr, "weight_decay": args.weight_decay} if args.weight_decay > 0 else {"lr": args.lr}
     if args.optimizer == "sam":
-        optimizer = SAM(train_params, base_opt_cls, rho=args.rho, adaptive=False, **opt_kwargs)
+        optimizer = SAM(train_params, base_opt_cls, rho=args.rho, adaptive=False,
+                        friendly=args.friendly_sam, friendly_lambda=args.friendly_lambda,
+                        friendly_sigma=args.friendly_sigma, **opt_kwargs)
     elif args.optimizer == "asam":
-        optimizer = SAM(train_params, base_opt_cls, rho=args.rho, adaptive=True, **opt_kwargs)
+        optimizer = SAM(train_params, base_opt_cls, rho=args.rho, adaptive=True,
+                        friendly=args.friendly_sam, friendly_lambda=args.friendly_lambda,
+                        friendly_sigma=args.friendly_sigma, **opt_kwargs)
     elif args.optimizer == "sophia":
         optimizer = SophiaG(train_params, lr=args.lr, rho=args.rho,
                             weight_decay=args.weight_decay, ef_weight=args.sophia_ef)
@@ -841,6 +1439,8 @@ def main():
         ef_w = args.sophia_ef if args.sophia_ef > 0.0 else 1.0
         optimizer = SAM(
             train_params, SophiaG, rho=sam_rho, adaptive=is_adaptive,
+            friendly=args.friendly_sam, friendly_lambda=args.friendly_lambda,
+            friendly_sigma=args.friendly_sigma,
             base_rho=args.rho, lr=args.lr, betas=(0.9, 0.999),
             weight_decay=args.weight_decay, ef_weight=ef_w,
         )
@@ -848,6 +1448,15 @@ def main():
         optimizer = base_opt_cls(train_params, **opt_kwargs)
 
     ema = ModelEMA(model, decay=args.ema_decay) if args.ema_decay > 0.0 else None
+    emb_dim_global = (model.head.in_features if getattr(model, "head", None) is not None
+                      else (args.feat_dim or DEFAULT_FEAT_DIM[args.model]))
+    xbm = ViewAwareXBM(args.xbm_size, emb_dim_global, device) if args.xbm_size > 0 else None
+    canon_aligner = (CanonicalNMAligner(num_classes, emb_dim_global, args.canon_momentum, device)
+                     if args.canon_weight > 0.0 else None)
+    qace_tracker = QualityMarginTracker() if args.qace else None
+    swad_start = args.swad_start_epoch if args.swad_start_epoch > 0 else max(1, args.min_save_epoch)
+    swad = (SWADAccumulator(start_epoch=swad_start, patience=args.swad_patience, step_freq=args.swad_step_freq)
+            if args.swad else None)
 
     scheduler = None
     warm_iters = int(args.warmup_epochs * len(train_loader))
@@ -916,20 +1525,40 @@ def main():
         p_grl = epoch / max(1, args.epochs)
         cur_grl = args.grl_weight * (2.0 / (1.0 + math.exp(-5.0 * p_grl)) - 1.0) if args.grl_weight > 0.0 else 0.0
         run_loss, correct, total = 0.0, 0, 0
-        for batch in train_loader:
-            if len(batch) == 3:
-                x, y, ang = batch
-                ang = ang.to(device, non_blocking=True)
-            else:
-                x, y = batch
-                ang = None
-            view_targets = (ang_lut[(ang - min_ang).clamp(0, max_ang - min_ang)]
-                            if (view_head is not None and ang is not None) else None)
+        for batch_idx, batch in enumerate(train_loader):
+            x, y = batch[0], batch[1]
+            idx_b = 2
+            ang = None
+            is_nm = None
+            if need_angle:
+                ang = batch[idx_b].to(device, non_blocking=True)
+                idx_b += 1
+            if need_cond:
+                is_nm = batch[idx_b].to(device, non_blocking=True)
+            cur_bank = xbm.get() if (xbm is not None and epoch >= args.xbm_start_epoch) else None
             x = to_float_input(x, device)
             if args.aug != "none":
-                x = augment_gait_batch(x, args.aug)
+                if ang is not None:
+                    x, ang = augment_gait_batch(x, args.aug, ang=ang)
+                else:
+                    x = augment_gait_batch(x, args.aug)
+            view_targets = (ang_lut[(ang - min_ang).clamp(0, max_ang - min_ang)]
+                            if (view_head is not None and ang is not None) else None)
             y = y.to(device, non_blocking=True)
-            if args.optimizer in ("sam", "asam", "samsophia", "asamsophia"):
+            teacher_emb = None
+            if teachers:
+                with torch.no_grad(), torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+                    t_list = []
+                    for tm, t_flip in teachers:
+                        te = F.normalize(tm.embed(x).float(), p=2, dim=1)
+                        if t_flip:
+                            te_f = F.normalize(tm.embed(torch.flip(x, dims=[-1])).float(), p=2, dim=1)
+                            te = F.normalize(te + te_f, p=2, dim=1)
+                        t_list.append(te)
+                    teacher_emb = t_list[0] if len(t_list) == 1 else F.normalize(torch.cat(t_list, dim=1), p=2, dim=1)
+            use_sam_step = (args.optimizer in ("sam", "asam", "samsophia", "asamsophia")
+                            and (batch_idx % args.sam_every == 0))
+            if use_sam_step:
                 # Giu nguyen mask Dropout giua buoc 1 va buoc 2 cua SAM/ASAM
                 # de gradient diff (g_adv - g_base) cua samsophia khong dinh nhieu Dropout.
                 cpu_rng = torch.get_rng_state()
@@ -942,6 +1571,8 @@ def main():
                         model, x, y, criterion, args,
                         active_arcface=active_arcface, cur_m=cur_m, ang=ang,
                         view_head=view_head, view_targets=view_targets, grl_lambda=cur_grl,
+                        bank=cur_bank, is_nm=is_nm, canon_aligner=canon_aligner,
+                        qace_tracker=qace_tracker, update_qace=True, teacher_emb=teacher_emb,
                     )
                 scaler.scale(loss).backward()
                 if use_scaler:
@@ -968,6 +1599,8 @@ def main():
                         model, x, y, criterion, args,
                         active_arcface=active_arcface, cur_m=cur_m, ang=ang,
                         view_head=view_head, view_targets=view_targets, grl_lambda=cur_grl,
+                        bank=cur_bank, is_nm=is_nm, canon_aligner=canon_aligner,
+                        qace_tracker=qace_tracker, update_qace=False, teacher_emb=teacher_emb,
                     )
                 scaler.scale(loss2).backward()
                 if use_scaler:
@@ -989,6 +1622,30 @@ def main():
                     optimizer.second_step(zero_grad=True)
                 if use_scaler:
                     scaler.update()
+            elif args.optimizer in ("sam", "asam", "samsophia", "asamsophia"):
+                # Periodic-SAM/ASAM: buoc trung gian dung base_optimizer (1 luot forward/backward)
+                enable_running_stats(model)
+                if view_head is not None:
+                    enable_running_stats(view_head)
+                optimizer.zero_grad()
+                with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+                    loss, out, emb = compute_batch_loss(
+                        model, x, y, criterion, args,
+                        active_arcface=active_arcface, cur_m=cur_m, ang=ang,
+                        view_head=view_head, view_targets=view_targets, grl_lambda=cur_grl,
+                        bank=cur_bank, is_nm=is_nm, canon_aligner=canon_aligner,
+                        qace_tracker=qace_tracker, update_qace=True, teacher_emb=teacher_emb,
+                    )
+                scaler.scale(loss).backward()
+                if use_scaler:
+                    scaler.unscale_(optimizer.base_optimizer)
+                if args.clip_grad > 0:
+                    torch.nn.utils.clip_grad_norm_(train_params, args.clip_grad)
+                if args.optimizer in ("samsophia", "asamsophia"):
+                    scaler.step(optimizer.base_optimizer, bs=x.size(0))
+                else:
+                    scaler.step(optimizer.base_optimizer)
+                scaler.update()
             elif args.optimizer == "sophia":
                 enable_running_stats(model)
                 if view_head is not None:
@@ -999,6 +1656,8 @@ def main():
                         model, x, y, criterion, args,
                         active_arcface=active_arcface, cur_m=cur_m, ang=ang,
                         view_head=view_head, view_targets=view_targets, grl_lambda=cur_grl,
+                        bank=cur_bank, is_nm=is_nm, canon_aligner=canon_aligner,
+                        qace_tracker=qace_tracker, update_qace=True, teacher_emb=teacher_emb,
                     )
                 scaler.scale(loss).backward()
                 if use_scaler:
@@ -1056,6 +1715,8 @@ def main():
                         model, x, y, criterion, args,
                         active_arcface=active_arcface, cur_m=cur_m, ang=ang,
                         view_head=view_head, view_targets=view_targets, grl_lambda=cur_grl,
+                        bank=cur_bank, is_nm=is_nm, canon_aligner=canon_aligner,
+                        qace_tracker=qace_tracker, update_qace=True, teacher_emb=teacher_emb,
                     )
                 scaler.scale(loss).backward()
                 if use_scaler:
@@ -1065,8 +1726,14 @@ def main():
                 scaler.step(optimizer)
                 scaler.update()
 
+            if xbm is not None and epoch >= args.xbm_start_epoch:
+                xbm.enqueue(emb, y, ang)
+            if canon_aligner is not None and is_nm is not None:
+                canon_aligner.update(emb, y, is_nm)
             if ema is not None:
                 ema.update(model)
+            if swad is not None:
+                swad.on_step(model, epoch)
             if scheduler is not None:
                 scheduler.step()
             run_loss += loss.item()
@@ -1137,6 +1804,8 @@ def main():
 
             if ema is not None:
                 ema.restore(model)
+            if swad is not None:
+                swad.on_val(model, epoch, sel_score)
         else:
             r_nm = r_bg = r_cl = r_mean = float("nan")
             print(f"Epoch [{epoch}/{args.epochs}] lr {cur_lr:.2e}{rho_str}{m_str} loss {tr_loss:.4f} acc {tr_acc:.2f}% | "
@@ -1152,6 +1821,39 @@ def main():
             if args.val_metric == "pairwise":
                 row += [pw_nm, pw_bg, pw_cl, pw_mean]
             csv.writer(f).writerow(row)
+
+    if swad is not None and swad.has_average():
+        swad_state = swad.get_averaged_state(model.state_dict())
+        model.load_state_dict(swad_state, strict=True)
+        recompute_bn_stats(model, train_loader, device, max_batches=200)
+        g_emb = extract_embeddings(model, val_g, device, val_bs, args.num_workers,
+                                   loader=val_g_loader, amp=use_amp)
+        p_emb = extract_embeddings(model, val_p, device, val_bs, args.num_workers,
+                                   loader=val_p_loader, amp=use_amp)
+        sw_pool, _ = rank1_openset(val_g.df, g_emb, val_p.df, p_emb)
+        sw_pw_mean = float("nan")
+        if args.val_metric == "pairwise":
+            sw_pw, _ = rank1_pairwise_openset(val_g.df, g_emb, val_p.df, p_emb)
+            sw_pw_mean = sw_pw["mean"]
+            sw_score = sw_pw_mean
+        else:
+            sw_score = sw_pool["mean"]
+        print(f"  [SWAD] n_avg={swad.best_n if swad.best_n > 0 else swad.cur_n} "
+              f"(val_ep={swad.best_val_epoch}) | swad val Pool {sw_pool['mean']:.2f}"
+              + (f" | 11x10 {sw_pw_mean:.2f}" if args.val_metric == "pairwise" else "")
+              + f" vs best_single {best:.2f} (ep {best_epoch})")
+        if sw_score >= best:
+            best, best_epoch = sw_score, swad.best_val_epoch
+            ckpt_obj = {
+                "model": model.state_dict(), "args": vars(args),
+                "num_classes": num_classes, "epoch": best_epoch,
+                "val_mean": best, "val_pool_mean": sw_pool["mean"],
+                "val_metric": args.val_metric, "swad_selected": True,
+            }
+            if args.val_metric == "pairwise":
+                ckpt_obj["val_pw_mean"] = sw_pw_mean
+            torch.save(ckpt_obj, ckpt_path)
+            print(f"  -> saved SWAD checkpoint (val {args.val_metric} Rank-1 {best:.2f})")
 
     print(f"Xong. Best epoch {best_epoch}, val {args.val_metric} Rank-1 {best:.2f} -> {ckpt_path}")
 

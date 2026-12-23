@@ -33,7 +33,7 @@ class SeqDataset(Dataset):
     def __init__(self, csv_file, frames_path="data/npy/casiab_v2/frames.npy",
                  T=30, train=False, eval_sample="center", ff_gei_m=0, eval_clips=1,
                  return_uint8=False, aug_temporal=False, eval_trim=0.0, return_angle=False,
-                 train_sample="clip"):
+                 train_sample="clip", return_cond=False):
         assert eval_sample in ("center", "linspace")
         assert train_sample in ("clip", "full", "random")
         assert ff_gei_m >= 0
@@ -46,6 +46,9 @@ class SeqDataset(Dataset):
         self.angles = (self.df["angle"].to_numpy(dtype=np.int64)
                        if "angle" in self.df.columns
                        else np.full(len(self.df), -1, dtype=np.int64))
+        self.is_nm = ((self.df["cond"].astype(str).str.lower() == "nm").to_numpy(dtype=np.int64)
+                      if "cond" in self.df.columns
+                      else np.ones(len(self.df), dtype=np.int64))
         self.frames_path = frames_path
         self.T = T
         self.train = train
@@ -57,6 +60,7 @@ class SeqDataset(Dataset):
         self.aug_temporal = bool(aug_temporal)
         self.eval_trim = float(eval_trim)
         self.return_angle = bool(return_angle)
+        self.return_cond = bool(return_cond)
         self._frames = None  # mo mmap o moi worker, khong pickle qua process
 
     def __len__(self):
@@ -142,13 +146,17 @@ class SeqDataset(Dataset):
         else:
             rel = self._pick(length)
             out_x = self._extract_clip(frames, start, length, rel)
+        if self.return_angle and self.return_cond:
+            return out_x, label, torch.tensor(int(self.angles[idx]), dtype=torch.long), torch.tensor(int(self.is_nm[idx]), dtype=torch.long)
         if self.return_angle:
             return out_x, label, torch.tensor(int(self.angles[idx]), dtype=torch.long)
+        if self.return_cond:
+            return out_x, label, torch.tensor(int(self.is_nm[idx]), dtype=torch.long)
         return out_x, label
 
 
 class GEIDataset(Dataset):
-    def __init__(self, csv_file, frames_path=None, return_uint8=False, return_angle=False):
+    def __init__(self, csv_file, frames_path=None, return_uint8=False, return_angle=False, return_cond=False):
         import os
         self.df = pd.read_csv(csv_file, dtype=CSV_DTYPES)
         self.paths = self.df["gei_path"].tolist()
@@ -156,10 +164,14 @@ class GEIDataset(Dataset):
         self.angles = (self.df["angle"].to_numpy(dtype=np.int64)
                        if "angle" in self.df.columns
                        else np.full(len(self.df), -1, dtype=np.int64))
+        self.is_nm = ((self.df["cond"].astype(str).str.lower() == "nm").to_numpy(dtype=np.int64)
+                      if "cond" in self.df.columns
+                      else np.ones(len(self.df), dtype=np.int64))
         self.npy_idx = self.df["npy_idx"].to_numpy() if "npy_idx" in self.df.columns else None
         self.frames_path = frames_path
         self.return_uint8 = bool(return_uint8)
         self.return_angle = bool(return_angle)
+        self.return_cond = bool(return_cond)
         self.use_npy = (self.npy_idx is not None and frames_path is not None
                         and os.path.exists(frames_path))
         self._frames = None
@@ -179,8 +191,12 @@ class GEIDataset(Dataset):
             x = self._cache[idx]
             if not self.return_uint8 and x.dtype == torch.uint8:
                 x = x.float().mul_(1.0 / 255.0)
+            if self.return_angle and self.return_cond:
+                return x, label, torch.tensor(int(self.angles[idx]), dtype=torch.long), torch.tensor(int(self.is_nm[idx]), dtype=torch.long)
             if self.return_angle:
                 return x, label, torch.tensor(int(self.angles[idx]), dtype=torch.long)
+            if self.return_cond:
+                return x, label, torch.tensor(int(self.is_nm[idx]), dtype=torch.long)
             return x, label
         if self.use_npy:
             img = np.array(self._get_frames()[int(self.npy_idx[idx])], copy=True)
@@ -197,6 +213,10 @@ class GEIDataset(Dataset):
             x = x_u8 if self.return_uint8 else x_u8.float().mul_(1.0 / 255.0)
         else:
             x = torch.from_numpy(np.asarray(img, dtype=np.float32) * (1.0 / 255.0)).unsqueeze(0)
+        if self.return_angle and self.return_cond:
+            return x, label, torch.tensor(int(self.angles[idx]), dtype=torch.long), torch.tensor(int(self.is_nm[idx]), dtype=torch.long)
         if self.return_angle:
             return x, label, torch.tensor(int(self.angles[idx]), dtype=torch.long)
+        if self.return_cond:
+            return x, label, torch.tensor(int(self.is_nm[idx]), dtype=torch.long)
         return x, label
