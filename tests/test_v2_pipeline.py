@@ -669,3 +669,33 @@ def test_cautious_rkd_and_coatpartflip():
     assert (oa != ang).any()
     assert should_tta_flip({"aug": "coatflip"}) and should_tta_flip({"aug": "coatpartflip"})
     assert should_tta_flip({"aug": "fullpart"}) and not should_tta_flip({"aug": "coat"})
+
+
+def test_deepgaitm_and_mpart():
+    torch.manual_seed(7)
+    x = torch.rand(2, 4, 1, 64, 64)
+    for name, fdim, is_part in (("deepgaitm", 1024, False), ("deepgaitmpart", 2048, True)):
+        m = build_model(name, num_classes=64, feat_dim=fdim)
+        n_params = sum(p.numel() for p in m.parameters())
+        assert 2_500_000 <= n_params <= 5_000_000, f"{name} params={n_params} out of [2.5M, 5.0M]"
+        for mod in m.modules():
+            if isinstance(mod, nn.Conv2d):
+                assert mod.kernel_size != (1, 1), f"{name} has 1x1 Conv2d!"
+            if isinstance(mod, nn.Conv3d):
+                assert mod.kernel_size != (1, 1, 1), f"{name} has 1x1 Conv3d!"
+        m.set_grad_ckpt(True)
+        m.train()
+        logits, emb = m(x, return_embed=True)
+        assert logits.shape == (2, 64) and emb.shape == (2, fdim)
+        if is_part:
+            pl, fp, fpo = m.forward_parts(x)
+            assert pl.shape == (2, 16, 64) and fp.shape[0] == 2 and fpo.shape[0] == 2
+            loss = pl.mean()
+        else:
+            loss = logits.mean()
+        loss.backward()
+        m.eval()
+        with torch.no_grad():
+            e2 = m.embed(x)
+            assert e2.shape == (2, fdim) and torch.isfinite(e2).all()
+        print(f"MID_MODEL_OK {name}: params={n_params:,}")

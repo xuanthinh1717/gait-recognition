@@ -903,3 +903,146 @@ class DeepGaitL3HPP(nn.Module):
         emb = self.embed(x)
         logits = self.head(self.drop(emb))
         return (logits, emb) if return_embed else logits
+
+
+class DeepGaitMBackbone(nn.Module):
+    """
+    Backbone co trung (~3.6-4.0M params, ROCm-safe, zero 1x1 conv):
+    Stem 2D (1->48, s=2) + Res3x3Block (48->96 @ 32x32)
+    + 2x P3D (96->160 s=2, 160->160 @ 16x16) + CBAM(160)
+    + 2x P3D (160->256, 256->256 @ 16x16) + CBAM(256) voi DropPath.
+    """
+
+    def __init__(self, in_c=1, drop_path_rate=0.12, grad_ckpt=False):
+        super().__init__()
+        self.grad_ckpt = bool(grad_ckpt)
+        self.stem = nn.Sequential(
+            nn.Conv2d(in_c, 48, 3, stride=2, padding=1, bias=False),    # 32x32
+            nn.BatchNorm2d(48),
+            nn.ReLU(inplace=True),
+        )
+        self.stage2 = Res3x3Block(48, 96, stride=1)                     # 32x32
+        dp = [drop_path_rate * (i + 1) / 4.0 for i in range(4)]
+        self.stage3 = nn.ModuleList([
+            _P3DResBlock(96, 160, spatial_stride=2, groups=8, drop_path=dp[0]),   # 16x16
+            _P3DResBlock(160, 160, spatial_stride=1, groups=8, drop_path=dp[1]),
+        ])
+        self.cbam3 = CBAMBlock(160, reduction=8)
+        self.stage4 = nn.ModuleList([
+            _P3DResBlock(160, 256, spatial_stride=1, groups=8, drop_path=dp[2]),  # 16x16
+            _P3DResBlock(256, 256, spatial_stride=1, groups=8, drop_path=dp[3]),
+        ])
+        self.cbam4 = CBAMBlock(256, reduction=8)
+
+    def _run_stage(self, blocks, x):
+        use_ckpt = self.training and self.grad_ckpt
+        for blk in blocks:
+            if use_ckpt:
+                x = torch.utils.checkpoint.checkpoint(blk, x, use_reentrant=False)
+            else:
+                x = blk(x)
+        return x
+
+    def forward(self, x):
+        B, T = x.shape[:2]
+        f = self.stage2(self.stem(x.flatten(0, 1)))                     # (B*T, 96, 32, 32)
+        f5d = f.view(B, T, 96, 32, 32).permute(0, 2, 1, 3, 4).contiguous()
+        f5d = self._run_stage(self.stage3, f5d)                         # (B, 160, T, 16, 16)
+        f2d = self.cbam3(f5d.permute(0, 2, 1, 3, 4).reshape(B * T, 160, 16, 16))
+        f5d = f2d.view(B, T, 160, 16, 16).permute(0, 2, 1, 3, 4).contiguous()
+        f5d = self._run_stage(self.stage4, f5d)                         # (B, 256, T, 16, 16)
+        return self.cbam4(f5d.permute(0, 2, 1, 3, 4).reshape(B * T, 256, 16, 16))
+
+
+class DeepGaitMHPP(nn.Module):
+    """
+    --model deepgaitm (co trung ~4.1M params, 100% ROCm-safe, zero 1x1 conv):
+        DeepGaitMBackbone -> HorizontalMaxAvgPool(16)
+        -> MCM-1D (k=3, k=5) + DyGait DAM -> Adaptive Temporal Router (256->32->3)
+        -> PartProjector(256, 16, feat_dim=1024) -> BNNeck -> Dropout(0.3) -> Linear.
+    """
+
+    def __init__(self, num_classes, feat_dim=1024, dropout=0.3, drop_path_rate=0.12, grad_ckpt=False):
+        super().__init__()
+        c = 256
+        self.backbone = DeepGaitMBackbone(in_c=1, drop_path_rate=drop_path_rate, grad_ckpt=grad_ckpt)
+        self.hpp_pool = HorizontalMaxAvgPool(num_parts=16)
+        self.mcm_conv3 = nn.Conv1d(c, c, kernel_size=3, padding=1, groups=8, bias=False)
+        self.mcm_bn3 = nn.BatchNorm1d(c)
+        self.mcm_conv5 = nn.Conv1d(c, c, kernel_size=5, padding=2, groups=8, bias=False)
+        self.mcm_bn5 = nn.BatchNorm1d(c)
+        self.dy_conv = nn.Conv1d(c, c, kernel_size=3, padding=1, groups=8, bias=False)
+        self.dy_bn = nn.BatchNorm1d(c)
+        self.router = nn.Sequential(
+            nn.Linear(c, 32),
+            nn.ReLU(inplace=True),
+            nn.Linear(32, 3),
+        )
+        self.part_proj = PartProjector(c, num_parts=16, out_dim=feat_dim)
+        self.bn = nn.BatchNorm1d(feat_dim)
+        self.drop = nn.Dropout(dropout)
+        self.head = nn.Linear(feat_dim, num_classes)
+
+    def set_grad_ckpt(self, enabled=True):
+        self.backbone.grad_ckpt = bool(enabled)
+
+    def _encode_parts(self, x):
+        B, T = x.shape[:2]
+        f = self.backbone(x)                                            # (B*T, 256, 16, 16)
+        parts_seq = self.hpp_pool(f)                                    # (B*T, 16, 256)
+        P = parts_seq.size(1)
+        p_t = parts_seq.view(B, T, P, 256).permute(0, 2, 3, 1).reshape(B * P, 256, T)
+        m3 = F.relu(self.mcm_bn3(self.mcm_conv3(p_t)))
+        m5 = F.relu(self.mcm_bn5(self.mcm_conv5(p_t)))
+        p_dyn_in = p_t - p_t.mean(dim=-1, keepdim=True)
+        p_dyn = F.relu(self.dy_bn(self.dy_conv(p_dyn_in)))
+        p_out = p_t + 0.5 * (m3 + m5) + 0.5 * p_dyn
+
+        f_max = p_out.amax(dim=-1)
+        f_mean = p_out.mean(dim=-1)
+        f_dyn = p_dyn.amax(dim=-1)
+        w = torch.softmax(self.router(f_mean), dim=-1)
+        fused = (
+            w[:, 0:1] * f_max
+            + w[:, 1:2] * f_mean
+            + w[:, 2:3] * f_dyn
+        )
+        return fused.view(B, P, 256)
+
+    def embed(self, x):
+        return self.bn(self.part_proj(self._encode_parts(x)))
+
+    def forward(self, x, return_embed=False):
+        emb = self.embed(x)
+        logits = self.head(self.drop(emb))
+        return (logits, emb) if return_embed else logits
+
+
+class DeepGaitMPart(DeepGaitMHPP):
+    """
+    --model deepgaitmpart (co trung ~4.5M params + OpenGait SeparatePartBNNeck, zero 1x1 conv):
+        Mac dinh feat_dim=2048 (16 x 128 chieu/part). Ho tro set_grad_ckpt(True).
+    """
+
+    def __init__(self, num_classes, feat_dim=2048, dropout=0.3, drop_path_rate=0.12, grad_ckpt=False):
+        super().__init__(num_classes, feat_dim=feat_dim, dropout=dropout,
+                         drop_path_rate=drop_path_rate, grad_ckpt=grad_ckpt)
+        del self.part_proj, self.bn, self.drop, self.head
+        self.part_neck = SeparatePartBNNeck(
+            256, num_parts=16, out_dim=feat_dim,
+            num_classes=num_classes, dropout=dropout,
+        )
+
+    def forward_parts(self, x):
+        return self.part_neck.forward_parts(self._encode_parts(x))
+
+    def embed(self, x):
+        _, _, feat_post = self.forward_parts(x)
+        return self.part_neck.embed_from_post(feat_post)
+
+    def forward(self, x, return_embed=False):
+        part_logits, _, feat_post = self.forward_parts(x)
+        logits = part_logits.mean(dim=1)
+        if return_embed:
+            return logits, self.part_neck.embed_from_post(feat_post)
+        return logits

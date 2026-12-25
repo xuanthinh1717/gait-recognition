@@ -1131,7 +1131,8 @@ def main():
                              "geipart", "gaitbase", "deepgaitp3d",
                              "fastset", "fastmt", "fastmtpart", "fastbilstm",
                              "fastpartattn", "fastgl", "fastres", "fastresmt", "fastresmtpart",
-                             "fastresmtdy", "deepgaitl2", "deepgaitl2part", "deepgaitl3"])
+                             "fastresmtdy", "deepgaitl2", "deepgaitl2part", "deepgaitl3",
+                             "deepgaitm", "deepgaitmpart"])
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--epochs", type=int, default=50)
     ap.add_argument("--lr", type=float, default=1e-4)
@@ -1264,7 +1265,7 @@ def main():
     ap.add_argument("--qace_h", type=float, default=0.333)
     # ---- model nang & tang toc / chung cat (mac dinh tat 100%) ----
     ap.add_argument("--grad_ckpt", action="store_true",
-                    help="bat gradient checkpointing cho deepgaitl2 / deepgaitl2part / deepgaitl3 de giam VRAM")
+                    help="bat gradient checkpointing cho deepgaitm / deepgaitmpart / deepgaitl2 / deepgaitl2part / deepgaitl3 de giam VRAM")
     ap.add_argument("--cautious", action="store_true",
                     help="dung CautiousAdamW (ICLR 2026) lam base optimizer cho adam/sam/asam")
     ap.add_argument("--sam_every", type=int, default=1,
@@ -1559,6 +1560,7 @@ def main():
             use_sam_step = (args.optimizer in ("sam", "asam", "samsophia", "asamsophia")
                             and (batch_idx % args.sam_every == 0))
             if use_sam_step:
+                optimizer.zero_grad()
                 # Giu nguyen mask Dropout giua buoc 1 va buoc 2 cua SAM/ASAM
                 # de gradient diff (g_adv - g_base) cua samsophia khong dinh nhieu Dropout.
                 cpu_rng = torch.get_rng_state()
@@ -1639,6 +1641,11 @@ def main():
                 scaler.scale(loss).backward()
                 if use_scaler:
                     scaler.unscale_(optimizer.base_optimizer)
+                if use_amp and not torch.isfinite(optimizer._grad_norm()):
+                    optimizer.zero_grad()
+                    if use_scaler:
+                        scaler.update()
+                    continue
                 if args.clip_grad > 0:
                     torch.nn.utils.clip_grad_norm_(train_params, args.clip_grad)
                 if args.optimizer in ("samsophia", "asamsophia"):
@@ -1646,6 +1653,7 @@ def main():
                 else:
                     scaler.step(optimizer.base_optimizer)
                 scaler.update()
+                optimizer.zero_grad()
             elif args.optimizer == "sophia":
                 enable_running_stats(model)
                 if view_head is not None:
@@ -1662,6 +1670,11 @@ def main():
                 scaler.scale(loss).backward()
                 if use_scaler:
                     scaler.unscale_(optimizer)
+                if use_amp and not all(torch.isfinite(p.grad).all() for p in train_params if p.grad is not None):
+                    optimizer.zero_grad()
+                    if use_scaler:
+                        scaler.update()
+                    continue
                 if args.clip_grad > 0:
                     torch.nn.utils.clip_grad_norm_(train_params, args.clip_grad)
                 scaler.step(optimizer, bs=x.size(0))
@@ -1721,6 +1734,11 @@ def main():
                 scaler.scale(loss).backward()
                 if use_scaler:
                     scaler.unscale_(optimizer)
+                if use_amp and not all(torch.isfinite(p.grad).all() for p in train_params if p.grad is not None):
+                    optimizer.zero_grad()
+                    if use_scaler:
+                        scaler.update()
+                    continue
                 if args.clip_grad > 0:
                     torch.nn.utils.clip_grad_norm_(train_params, args.clip_grad)
                 scaler.step(optimizer)

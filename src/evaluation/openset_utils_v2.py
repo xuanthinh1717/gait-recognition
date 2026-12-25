@@ -16,7 +16,8 @@ from src.models.deepgait_p3d_v2 import ResGEIPart, GaitBasePart, DeepGaitP3D
 from src.models.fast_gait_v2 import (FastSetHPP, FastMTHPP, FastMTPart, FastBiLSTMHPP,
                                      FastPartAttnHPP, FastGLHPP, FastResHPP, FastResMTHPP,
                                      FastResMTPart, FastResMTDyHPP, DeepGaitL2HPP,
-                                     DeepGaitL2Part, DeepGaitL3HPP)
+                                     DeepGaitL2Part, DeepGaitL3HPP, DeepGaitMHPP,
+                                     DeepGaitMPart)
 from src.datasets.gait_dataset_v2 import GEIDataset, SeqDataset
 
 CONDS = ("nm", "bg", "cl")
@@ -28,6 +29,7 @@ DEFAULT_DROPOUT = {
     "fastpartattn": 0.2, "fastgl": 0.2, "fastres": 0.2, "fastresmt": 0.2,
     "fastresmtpart": 0.2, "fastresmtdy": 0.2, "deepgaitl2": 0.3,
     "deepgaitl2part": 0.3, "deepgaitl3": 0.35,
+    "deepgaitm": 0.3, "deepgaitmpart": 0.3,
 }
 DEFAULT_FEAT_DIM = {
     "gei": 1024, "lstm": 256, "mean": 256,
@@ -37,6 +39,7 @@ DEFAULT_FEAT_DIM = {
     "fastpartattn": 1024, "fastgl": 1024, "fastres": 1024, "fastresmt": 1024,
     "fastresmtpart": 2048, "fastresmtdy": 1024, "deepgaitl2": 1024,
     "deepgaitl2part": 2048, "deepgaitl3": 1024,
+    "deepgaitm": 1024, "deepgaitmpart": 2048,
 }
 FLIP_AUG_MODES = ("flip", "coatflip", "coatpartflip", "full", "fullpart")
 
@@ -89,6 +92,10 @@ def build_model(name, num_classes, dropout=None, pool="mean", feat_dim=None, lst
         return DeepGaitL2Part(num_classes=num_classes, feat_dim=feat_dim, dropout=dropout)
     if name == "deepgaitl3":
         return DeepGaitL3HPP(num_classes=num_classes, feat_dim=feat_dim, dropout=dropout)
+    if name == "deepgaitm":
+        return DeepGaitMHPP(num_classes=num_classes, feat_dim=feat_dim, dropout=dropout)
+    if name == "deepgaitmpart":
+        return DeepGaitMPart(num_classes=num_classes, feat_dim=feat_dim, dropout=dropout)
     return CNNLSTM(num_classes, temporal=name, feat_dim=feat_dim, dropout=dropout,
                    pool=pool, lstm_layers=lstm_layers)
 
