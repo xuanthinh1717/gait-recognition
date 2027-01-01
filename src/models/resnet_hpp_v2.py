@@ -97,7 +97,7 @@ class HPPPartHead(nn.Module):
             f_max = F.adaptive_max_pool2d(feat_2d, (self.num_parts, 1)).squeeze(-1)
             f_avg = F.adaptive_avg_pool2d(feat_2d, (self.num_parts, 1)).squeeze(-1)
         else:
-            f_max = feat_2d.max(dim=-1).values
+            f_max = feat_2d.amax(dim=-1)
             f_avg = feat_2d.mean(dim=-1)
         # (B, P, C)
         parts = (f_max + f_avg).transpose(1, 2)

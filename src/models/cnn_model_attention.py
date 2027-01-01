@@ -19,13 +19,10 @@ class ChannelAttention(nn.Module):
         self.sigmoid = nn.Sigmoid()
 
     def forward(self, x):
-        b, c, _, _ = x.shape
+        avg_out = self.mlp(x.mean(dim=(-2, -1)))
+        max_out = self.mlp(x.amax(dim=(-2, -1)))
 
-        avg_out = self.mlp(self.avg_pool(x).view(b, c))
-        max_out = self.mlp(self.max_pool(x).view(b, c))
-
-        scale = self.sigmoid(avg_out + max_out)
-        scale = scale.view(b, c, 1, 1)
+        scale = self.sigmoid(avg_out + max_out).unsqueeze(-1).unsqueeze(-1)
 
         return x * scale
 
@@ -46,7 +43,7 @@ class SpatialAttention(nn.Module):
 
     def forward(self, x):
         avg_out = torch.mean(x, dim=1, keepdim=True)
-        max_out, _ = torch.max(x, dim=1, keepdim=True)
+        max_out = x.amax(dim=1, keepdim=True)
 
         concat = torch.cat([avg_out, max_out], dim=1)
         scale = self.sigmoid(self.conv(concat))

@@ -220,7 +220,41 @@ def fit_train_hubness(train_emb, g_emb, mode="csls", k=10, temp=10.0):
     raise ValueError(f"Unknown hubness mode: {mode}")
 
 
-def rank1_openset(g_df, g_emb, p_df, p_emb, hubness_pen=None, hub_alpha=0.5):
+_GPU_SIM_THRESHOLD = 200_000
+
+
+def _argmax_cosine_sim(p_sub_mat, g_mat, pen=None, hub_alpha=0.5, mask_cols=None,
+                       g_t=None, pen_t=None, use_gpu=True, chunk_size=4096):
+    """Tinh argmax(p @ g.T - hub_alpha * pen) theo chunk GPU khi ma tran du lon, fallback CPU."""
+    if use_gpu and g_t is not None:
+        try:
+            n_p = p_sub_mat.shape[0]
+            out = np.empty(n_p, dtype=np.int64)
+            mask_t = (torch.from_numpy(mask_cols).to(g_t.device)
+                      if mask_cols is not None else None)
+            with torch.no_grad():
+                for s in range(0, n_p, chunk_size):
+                    e = min(n_p, s + chunk_size)
+                    p_t = torch.from_numpy(p_sub_mat[s:e]).to(g_t.device, dtype=torch.float32)
+                    sim = p_t @ g_t.T
+                    if pen_t is not None:
+                        sim = sim - float(hub_alpha) * pen_t.unsqueeze(0)
+                    if mask_t is not None:
+                        sim[:, mask_t] = float("-inf")
+                    out[s:e] = sim.argmax(dim=1).cpu().numpy()
+            return out
+        except RuntimeError:
+            pass
+    sim = p_sub_mat @ g_mat.T
+    if pen is not None:
+        sim = sim - float(hub_alpha) * pen[None, :]
+    if mask_cols is not None:
+        sim[:, mask_cols] = -np.inf
+    return sim.argmax(axis=1)
+
+
+def rank1_openset(g_df, g_emb, p_df, p_emb, hubness_pen=None, hub_alpha=0.5,
+                  use_gpu=True, chunk_size=4096):
     """
     Rank-1 chuan gallery-probe, khoang cach cosine.
     Voi moi (dieu kien probe, goc probe): gallery = moi mau gallery o goc KHAC goc probe;
@@ -237,30 +271,43 @@ def rank1_openset(g_df, g_emb, p_df, p_emb, hubness_pen=None, hub_alpha=0.5):
     p_sub, p_ang = p_df["subject"].to_numpy(), p_df["angle"].to_numpy()
     p_cond = p_df["cond"].to_numpy()
 
-    per_angle = {}
-    for cond in CONDS:
-        cm = p_cond == cond
-        if not cm.any():
-            continue
-        res = {}
-        for ang in sorted(set(p_ang[cm])):
-            idx = np.where(cm & (p_ang == ang))[0]
-            if not (g_ang != ang).any():            # khong con gallery nao khac goc
+    can_gpu = bool(use_gpu and torch.cuda.is_available() and (p.shape[0] * g.shape[0] >= _GPU_SIM_THRESHOLD))
+    g_t = pen_t = None
+    if can_gpu:
+        try:
+            g_t = torch.from_numpy(g).to("cuda", dtype=torch.float32)
+            pen_t = torch.from_numpy(pen).to("cuda", dtype=torch.float32) if pen is not None else None
+        except RuntimeError:
+            g_t = pen_t = None
+
+    try:
+        per_angle = {}
+        for cond in CONDS:
+            cm = p_cond == cond
+            if not cm.any():
                 continue
-            sim = p[idx] @ g.T
-            if pen is not None:
-                sim = sim - float(hub_alpha) * pen[None, :]
-            sim[:, g_ang == ang] = -np.inf          # bo cung goc
-            nn = sim.argmax(axis=1)
-            res[int(ang)] = float((g_sub[nn] == p_sub[idx]).mean() * 100)
-        per_angle[cond] = res
+            res = {}
+            for ang in sorted(set(p_ang[cm])):
+                idx = np.where(cm & (p_ang == ang))[0]
+                if not (g_ang != ang).any():            # khong con gallery nao khac goc
+                    continue
+                same_mask = (g_ang == ang)
+                nn = _argmax_cosine_sim(
+                    p[idx], g, pen=pen, hub_alpha=hub_alpha, mask_cols=same_mask,
+                    g_t=g_t, pen_t=pen_t, use_gpu=(g_t is not None), chunk_size=chunk_size,
+                )
+                res[int(ang)] = float((g_sub[nn] == p_sub[idx]).mean() * 100)
+            per_angle[cond] = res
+    finally:
+        del g_t, pen_t
 
     per_cond = {c: float(np.mean(list(r.values()))) for c, r in per_angle.items()}
     per_cond["mean"] = float(np.mean([per_cond[c] for c in per_angle]))
     return per_cond, per_angle
 
 
-def rank1_pairwise_openset(g_df, g_emb, p_df, p_emb, hubness_pen=None, hub_alpha=0.5):
+def rank1_pairwise_openset(g_df, g_emb, p_df, p_emb, hubness_pen=None, hub_alpha=0.5,
+                           use_gpu=True, chunk_size=4096):
     """
     Rank-1 chuan bai bao CASIA-B / OpenGait (Pairwise Cross-View, vd 11x10 = 110 cap goc).
     Voi moi (dieu kien probe, goc probe), danh gia RIENG RE voi tung goc gallery != goc probe,
@@ -274,26 +321,48 @@ def rank1_pairwise_openset(g_df, g_emb, p_df, p_emb, hubness_pen=None, hub_alpha
     g_angs = sorted(set(g_ang))
     g_idx_by_ang = {int(ga): np.where(g_ang == ga)[0] for ga in g_angs}
 
-    per_angle = {}
-    for cond in CONDS:
-        cm = p_cond == cond
-        if not cm.any():
-            continue
-        res = {}
-        for pa in sorted(set(p_ang[cm])):
-            p_idx = np.where(cm & (p_ang == pa))[0]
-            pair_accs = []
+    can_gpu = bool(use_gpu and torch.cuda.is_available() and (p.shape[0] * g.shape[0] >= _GPU_SIM_THRESHOLD))
+    g_t_by_ang = {}
+    pen_t_by_ang = {}
+    if can_gpu:
+        try:
             for ga, g_idx in g_idx_by_ang.items():
-                if ga == int(pa):
-                    continue
-                sim = p[p_idx] @ g[g_idx].T
+                g_t_by_ang[ga] = torch.from_numpy(g[g_idx]).to("cuda", dtype=torch.float32)
                 if pen is not None:
-                    sim = sim - float(hub_alpha) * pen[g_idx][None, :]
-                nn = sim.argmax(axis=1)
-                pair_accs.append(float((g_sub[g_idx[nn]] == p_sub[p_idx]).mean() * 100))
-            if pair_accs:
-                res[int(pa)] = float(np.mean(pair_accs))
-        per_angle[cond] = res
+                    pen_t_by_ang[ga] = torch.from_numpy(pen[g_idx]).to("cuda", dtype=torch.float32)
+        except RuntimeError:
+            g_t_by_ang.clear()
+            pen_t_by_ang.clear()
+
+    try:
+        per_angle = {}
+        for cond in CONDS:
+            cm = p_cond == cond
+            if not cm.any():
+                continue
+            res = {}
+            for pa in sorted(set(p_ang[cm])):
+                p_idx = np.where(cm & (p_ang == pa))[0]
+                pair_accs = []
+                for ga, g_idx in g_idx_by_ang.items():
+                    if ga == int(pa):
+                        continue
+                    g_t = g_t_by_ang.get(ga)
+                    pen_t = pen_t_by_ang.get(ga)
+                    nn = _argmax_cosine_sim(
+                        p[p_idx], g[g_idx],
+                        pen=(pen[g_idx] if pen is not None else None),
+                        hub_alpha=hub_alpha, mask_cols=None,
+                        g_t=g_t, pen_t=pen_t,
+                        use_gpu=(g_t is not None), chunk_size=chunk_size,
+                    )
+                    pair_accs.append(float((g_sub[g_idx[nn]] == p_sub[p_idx]).mean() * 100))
+                if pair_accs:
+                    res[int(pa)] = float(np.mean(pair_accs))
+            per_angle[cond] = res
+    finally:
+        g_t_by_ang.clear()
+        pen_t_by_ang.clear()
 
     per_cond = {c: float(np.mean(list(r.values()))) for c, r in per_angle.items()}
     per_cond["mean"] = float(np.mean([per_cond[c] for c in per_angle]))

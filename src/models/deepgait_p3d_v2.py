@@ -95,6 +95,57 @@ class SeparatePartBNNeck(nn.Module):
             return z.reshape(feat_post.size(0), self.num_parts * self.part_dim)
 
 
+def _apply_bn3d_as_2d(y_2d, bn3d):
+    """Ap dung nn.BatchNorm3d len tensor 4D (N, C, H, W) voi cung running stats & momentum."""
+    if bn3d.training and bn3d.track_running_stats and bn3d.num_batches_tracked is not None:
+        bn3d.num_batches_tracked.add_(1)
+    if bn3d.momentum is None:
+        exp_avg = 0.0 if bn3d.num_batches_tracked is None else 1.0 / float(bn3d.num_batches_tracked)
+    else:
+        exp_avg = bn3d.momentum
+    return F.batch_norm(
+        y_2d,
+        bn3d.running_mean if (not bn3d.training or bn3d.track_running_stats) else None,
+        bn3d.running_var if (not bn3d.training or bn3d.track_running_stats) else None,
+        bn3d.weight, bn3d.bias,
+        bn3d.training or not bn3d.track_running_stats,
+        exp_avg, bn3d.eps,
+    )
+
+
+def spatial_conv3d_bn_as_2d(x_2d, conv3d, bn3d, relu=False):
+    """Chay Conv3d(kernel=(1,kH,kW)) + BatchNorm3d duoi dang Conv2d + BN tren (B*T, C, H, W)."""
+    w = conv3d.weight.squeeze(2)
+    y = F.conv2d(
+        x_2d, w, conv3d.bias,
+        stride=(conv3d.stride[1], conv3d.stride[2]),
+        padding=(conv3d.padding[1], conv3d.padding[2]),
+        dilation=(conv3d.dilation[1], conv3d.dilation[2]),
+        groups=conv3d.groups,
+    )
+    y = _apply_bn3d_as_2d(y, bn3d)
+    return F.relu(y, inplace=True) if relu else y
+
+
+def temporal_conv3d_bn_as_2d(x_5d, conv3d, bn3d, relu=False):
+    """Chay Conv3d(kernel=(kT,1,1)) + BatchNorm3d duoi dang Conv2d(kT,1) tren (B, C, T, H*W)."""
+    B, C, T, H, W = x_5d.shape
+    x_c = x_5d if x_5d.is_contiguous() else x_5d.contiguous()
+    x_t = x_c.view(B, C, T, H * W)
+    w = conv3d.weight.squeeze(-1)
+    y = F.conv2d(
+        x_t, w, conv3d.bias,
+        stride=(conv3d.stride[0], 1),
+        padding=(conv3d.padding[0], 0),
+        dilation=(conv3d.dilation[0], 1),
+        groups=conv3d.groups,
+    )
+    y = _apply_bn3d_as_2d(y, bn3d)
+    if relu:
+        y = F.relu(y, inplace=True)
+    return y.view(B, -1, T, H, W)
+
+
 class P3DResBlock(nn.Module):
     """
     Pseudo-3D Residual Block (DeepGaitV2-P3D):
@@ -103,6 +154,7 @@ class P3DResBlock(nn.Module):
 
     def __init__(self, in_c, out_c, stride=1):
         super().__init__()
+        self.fast_p3d = False
         self.spatial1 = nn.Sequential(
             nn.Conv3d(in_c, out_c, kernel_size=(1, 3, 3), stride=(1, stride, stride),
                       padding=(0, 1, 1), bias=False),
@@ -130,10 +182,26 @@ class P3DResBlock(nn.Module):
         self.relu = nn.ReLU(inplace=True)
 
     def forward(self, x):
-        out = self.spatial1(x)
-        out = self.temporal(out)
-        out = self.spatial2(out)
-        return self.relu(out + self.shortcut(x))
+        if not self.fast_p3d:
+            out = self.spatial1(x)
+            out = self.temporal(out)
+            out = self.spatial2(out)
+            return self.relu(out + self.shortcut(x))
+        B, C, T, H, W = x.shape
+        x_2d = x.permute(0, 2, 1, 3, 4).reshape(B * T, C, H, W)
+        s1_2d = spatial_conv3d_bn_as_2d(x_2d, self.spatial1[0], self.spatial1[1], relu=True)
+        C2, H2, W2 = s1_2d.shape[1], s1_2d.shape[2], s1_2d.shape[3]
+        s1_5d = s1_2d.view(B, T, C2, H2, W2).permute(0, 2, 1, 3, 4).contiguous()
+        t_5d = temporal_conv3d_bn_as_2d(s1_5d, self.temporal[0], self.temporal[1], relu=True)
+        t_2d = t_5d.permute(0, 2, 1, 3, 4).reshape(B * T, C2, H2, W2)
+        out_2d = spatial_conv3d_bn_as_2d(t_2d, self.spatial2[0], self.spatial2[1], relu=False)
+        out_5d = out_2d.view(B, T, C2, H2, W2).permute(0, 2, 1, 3, 4)
+        if isinstance(self.shortcut, nn.Identity):
+            sc_5d = x
+        else:
+            sc_2d = spatial_conv3d_bn_as_2d(x_2d, self.shortcut[0], self.shortcut[1], relu=False)
+            sc_5d = sc_2d.view(B, T, C2, H2, W2).permute(0, 2, 1, 3, 4)
+        return self.relu(out_5d + sc_5d)
 
 
 class ResGEIPart(nn.Module):

@@ -16,11 +16,19 @@ import torch.nn.functional as F
 
 try:
     from src.models.cnn_model_attention import CBAMBlock
-    from src.models.deepgait_p3d_v2 import SeparatePartBNNeck
+    from src.models.deepgait_p3d_v2 import (
+        SeparatePartBNNeck,
+        spatial_conv3d_bn_as_2d,
+        temporal_conv3d_bn_as_2d,
+    )
     from src.models.resnet_hpp_v2 import BasicResBlock
 except ImportError:
     from cnn_model_attention import CBAMBlock
-    from deepgait_p3d_v2 import SeparatePartBNNeck
+    from deepgait_p3d_v2 import (
+        SeparatePartBNNeck,
+        spatial_conv3d_bn_as_2d,
+        temporal_conv3d_bn_as_2d,
+    )
     from resnet_hpp_v2 import BasicResBlock
 
 
@@ -299,6 +307,7 @@ class _FastP3DBlock(nn.Module):
 
     def __init__(self, in_c, out_c, spatial_stride=1, groups=4):
         super().__init__()
+        self.fast_p3d = False
         self.spatial = nn.Sequential(
             nn.Conv3d(in_c, out_c, kernel_size=(1, 3, 3),
                       stride=(1, spatial_stride, spatial_stride),
@@ -312,9 +321,17 @@ class _FastP3DBlock(nn.Module):
         self.relu = nn.ReLU(inplace=True)
 
     def forward(self, x):
-        s = self.spatial(x)
-        t = self.temp_bn(self.temp_conv(s))
-        return self.relu(s + t)
+        if not self.fast_p3d:
+            s = self.spatial(x)
+            t = self.temp_bn(self.temp_conv(s))
+            return self.relu(s + t)
+        B, C, T, H, W = x.shape
+        x_2d = x.permute(0, 2, 1, 3, 4).reshape(B * T, C, H, W)
+        s_2d = spatial_conv3d_bn_as_2d(x_2d, self.spatial[0], self.spatial[1], relu=True)
+        C2, H2, W2 = s_2d.shape[1], s_2d.shape[2], s_2d.shape[3]
+        s_5d = s_2d.view(B, T, C2, H2, W2).permute(0, 2, 1, 3, 4).contiguous()
+        t_5d = temporal_conv3d_bn_as_2d(s_5d, self.temp_conv, self.temp_bn, relu=False)
+        return self.relu(s_5d + t_5d)
 
 
 class FastGLHPP(nn.Module):
@@ -611,6 +628,7 @@ class _P3DResBlock(nn.Module):
 
     def __init__(self, in_c, out_c, spatial_stride=1, groups=8, drop_path=0.0):
         super().__init__()
+        self.fast_p3d = False
         self.spatial1 = nn.Sequential(
             nn.Conv3d(in_c, out_c, kernel_size=(1, 3, 3),
                       stride=(1, spatial_stride, spatial_stride),
@@ -641,10 +659,27 @@ class _P3DResBlock(nn.Module):
         self.drop_path = _DropPath(drop_path)
 
     def forward(self, x):
-        s1 = self.spatial1(x)
-        st = s1 + self.temporal(s1)
-        out = self.spatial2(st)
-        return F.relu(self.drop_path(out) + self.shortcut(x))
+        if not self.fast_p3d:
+            s1 = self.spatial1(x)
+            st = s1 + self.temporal(s1)
+            out = self.spatial2(st)
+            return F.relu(self.drop_path(out) + self.shortcut(x))
+        B, C, T, H, W = x.shape
+        x_2d = x.permute(0, 2, 1, 3, 4).reshape(B * T, C, H, W)
+        s1_2d = spatial_conv3d_bn_as_2d(x_2d, self.spatial1[0], self.spatial1[1], relu=True)
+        C2, H2, W2 = s1_2d.shape[1], s1_2d.shape[2], s1_2d.shape[3]
+        s1_5d = s1_2d.view(B, T, C2, H2, W2).permute(0, 2, 1, 3, 4).contiguous()
+        t_5d = temporal_conv3d_bn_as_2d(s1_5d, self.temporal[0], self.temporal[1], relu=True)
+        st_5d = s1_5d + t_5d
+        st_2d = st_5d.permute(0, 2, 1, 3, 4).reshape(B * T, C2, H2, W2)
+        out_2d = spatial_conv3d_bn_as_2d(st_2d, self.spatial2[0], self.spatial2[1], relu=False)
+        out_5d = out_2d.view(B, T, C2, H2, W2).permute(0, 2, 1, 3, 4)
+        if isinstance(self.shortcut, nn.Identity):
+            sc_5d = x
+        else:
+            sc_2d = spatial_conv3d_bn_as_2d(x_2d, self.shortcut[0], self.shortcut[1], relu=False)
+            sc_5d = sc_2d.view(B, T, C2, H2, W2).permute(0, 2, 1, 3, 4)
+        return F.relu(self.drop_path(out_5d) + sc_5d)
 
 
 class DeepGaitL2Backbone(nn.Module):

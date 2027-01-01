@@ -66,7 +66,7 @@ class SAM(torch.optim.Optimizer):
                 e_w = (torch.pow(p, 2) if group["adaptive"] else 1.0) * g_use * scale.to(p)
                 p.add_(e_w)  # leo len diem co loss cao nhat trong ban kinh sam_rho: w + e(w)
         if zero_grad:
-            self.zero_grad()
+            self.zero_grad(set_to_none=True)
 
     @torch.no_grad()
     def second_step(self, zero_grad=False, **step_kwargs):
@@ -82,7 +82,7 @@ class SAM(torch.optim.Optimizer):
                     )
         self.base_optimizer.step(**step_kwargs)       # cap nhat w bang gradient tai w + e(w)
         if zero_grad:
-            self.zero_grad()
+            self.zero_grad(set_to_none=True)
 
     def _grad_norm(self, eff_grads=None):
         shared_device = self.param_groups[0]["params"][0].device

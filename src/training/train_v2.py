@@ -949,6 +949,58 @@ def _apply_logit_norm(logits, tau):
     return lf / (lf.norm(p=2, dim=-1, keepdim=True).clamp(min=1e-6) * float(tau))
 
 
+def get_backbone_module(model):
+    """Tra ve submodule backbone de ho tro freeze / differential LR cho cac kien truc GEI."""
+    if hasattr(model, "backbone"):
+        return model.backbone
+    if hasattr(model, "conv"):
+        return model.conv
+    return None
+
+
+def set_backbone_requires_grad(model, req_grad: bool) -> int:
+    """Dong bang hoac mo bang tham so backbone, tra ve so tensor da cap nhat."""
+    bb = get_backbone_module(model)
+    if bb is None:
+        return 0
+    count = 0
+    for p in bb.parameters():
+        p.requires_grad_(req_grad)
+        count += 1
+    return count
+
+
+def load_pretrained_weights(model, ckpt_path: str, skip_bn: bool = False):
+    """Nap trong so pretrained vao model, tu dong bo qua lop head lech so lop / mismatch shape."""
+    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    src_state = ckpt["model"] if isinstance(ckpt, dict) and "model" in ckpt else ckpt
+    dst_state = model.state_dict()
+    filtered = {}
+    skipped_head = 0
+    skipped_bn = 0
+    skipped_mismatch = 0
+    loaded_params = 0
+    for k, v in src_state.items():
+        if k.startswith("head.") or k.endswith(".part_head") or k.endswith(".part_bias") or ".part_head." in k:
+            skipped_head += 1
+            continue
+        if skip_bn and (k.startswith("bn.") or k.startswith("part_neck.bn.")):
+            skipped_bn += 1
+            continue
+        if k not in dst_state or v.shape != dst_state[k].shape:
+            skipped_mismatch += 1
+            continue
+        filtered[k] = v
+        loaded_params += v.numel()
+    missing, unexpected = model.load_state_dict(filtered, strict=False)
+    print(f"Pretrained: loaded {len(filtered)} tensors ({loaded_params:,} params) tu {ckpt_path} | "
+          f"skipped head={skipped_head}, bnneck={skipped_bn}, mismatch={skipped_mismatch} | "
+          f"target_missing={len(missing)}, unexpected={len(unexpected)}")
+    return {"loaded": len(filtered), "loaded_params": loaded_params,
+            "skipped_head": skipped_head, "skipped_bn": skipped_bn,
+            "skipped_mismatch": skipped_mismatch, "missing_keys": list(missing)}
+
+
 def load_frozen_teachers(paths, device):
     """Nap danh sach teacher checkpoints da dong bang de chung cat Relational KD."""
     teachers = []
@@ -1266,6 +1318,8 @@ def main():
     # ---- model nang & tang toc / chung cat (mac dinh tat 100%) ----
     ap.add_argument("--grad_ckpt", action="store_true",
                     help="bat gradient checkpointing cho deepgaitm / deepgaitmpart / deepgaitl2 / deepgaitl2part / deepgaitl3 de giam VRAM")
+    ap.add_argument("--fast_p3d", choices=["auto", "on", "off"], default="auto",
+                    help="dung duong chay 2D-P3D tuong duong toan hoc (auto: bat tren CUDA, tat tren ROCm)")
     ap.add_argument("--cautious", action="store_true",
                     help="dung CautiousAdamW (ICLR 2026) lam base optimizer cho adam/sam/asam")
     ap.add_argument("--sam_every", type=int, default=1,
@@ -1274,9 +1328,24 @@ def main():
                     help="danh sach checkpoint Teacher cho Relational KD (ho tro 1 hoac nhieu teacher)")
     ap.add_argument("--kd_weight", type=float, default=0.0,
                     help="trong so Relational Cosine Similarity KD (CVPR 2019, 0 = tat)")
+    # ---- transfer learning / fine-tuning (mac dinh tat 100%) ----
+    ap.add_argument("--pretrained", type=str, default=None,
+                    help="duong dan checkpoint .pth de khoi tao trong so (tu bo qua lop head lech so lop)")
+    ap.add_argument("--pretrained_skip_bn", action="store_true",
+                    help="bo qua BNNeck (bn.* / part_neck.bn.*) khi load --pretrained")
+    ap.add_argument("--backbone_lr_mult", type=float, default=1.0,
+                    help="he so nhan LR cho backbone (vd 0.25 khi fine-tune; 1.0 = dong deu)")
+    ap.add_argument("--freeze_backbone_epochs", type=int, default=0,
+                    help="dong bang backbone trong N epoch dau de on dinh head moi (0 = tat)")
+    ap.add_argument("--no_val", action="store_true",
+                    help="tat validation (khi gop train+val), chi luu checkpoint EMA tai epoch cuoi")
     args = ap.parse_args()
     if args.sam_every < 1:
         sys.exit("--sam_every phai >= 1.")
+    if args.backbone_lr_mult <= 0.0:
+        sys.exit("--backbone_lr_mult phai > 0.")
+    if args.freeze_backbone_epochs < 0:
+        sys.exit("--freeze_backbone_epochs phai >= 0.")
 
     if args.tag and not re.fullmatch(r"[A-Za-z0-9]+", args.tag):
         sys.exit("--tag chi gom chu va so (khong dau gach).")
@@ -1329,7 +1398,7 @@ def main():
                                  "arcface", "arcface_s", "arcface_m", "arcface_k",
                                  "switch_arcface_acc", "arcface_warmup", "arcface_weight",
                                  "sophia_k", "sophia_ef", "ema_decay", "min_save_epoch",
-                                 "val_every", "amp", "amp_dtype", "aug", "aug_temporal", "train_sample",
+                                 "val_every", "amp", "amp_dtype", "fast_p3d", "aug", "aug_temporal", "train_sample",
                                  "friendly_sam", "friendly_lambda", "friendly_sigma",
                                  "swad", "swad_start_epoch", "swad_patience", "swad_step_freq",
                                  "xbm_size", "xbm_start_epoch", "rtm_weight", "rtm_beta",
@@ -1348,10 +1417,13 @@ def main():
                             return_uint8=True, aug_temporal=args.aug_temporal,
                             return_angle=need_angle, return_cond=need_cond,
                             train_sample=args.train_sample)
-    val_g = make_dataset(args.model, f"{sp}/val_gallery.csv", args.frames, args.T, train=False,
-                         eval_sample=args.eval_sample, ff_gei_m=args.ff_gei_m, return_uint8=True)
-    val_p = make_dataset(args.model, f"{sp}/val_probe.csv", args.frames, args.T, train=False,
-                         eval_sample=args.eval_sample, ff_gei_m=args.ff_gei_m, return_uint8=True)
+    if args.no_val:
+        val_g = val_p = None
+    else:
+        val_g = make_dataset(args.model, f"{sp}/val_gallery.csv", args.frames, args.T, train=False,
+                             eval_sample=args.eval_sample, ff_gei_m=args.ff_gei_m, return_uint8=True)
+        val_p = make_dataset(args.model, f"{sp}/val_probe.csv", args.frames, args.T, train=False,
+                             eval_sample=args.eval_sample, ff_gei_m=args.ff_gei_m, return_uint8=True)
 
     gen = torch.Generator().manual_seed(args.seed)
     persist = args.num_workers > 0
@@ -1374,20 +1446,37 @@ def main():
             worker_init_fn=seed_worker, generator=gen, persistent=persist,
         )
     val_bs = 64 if args.model in ("gei", "geihpp", "geipart") else 16
-    val_g_loader = make_loader(val_g, batch_size=val_bs, num_workers=args.num_workers,
-                               pin_memory=pin_mem, shuffle=False, persistent=persist)
-    val_p_loader = make_loader(val_p, batch_size=val_bs, num_workers=args.num_workers,
-                               pin_memory=pin_mem, shuffle=False, persistent=persist)
+    if args.no_val:
+        val_g_loader = val_p_loader = None
+    else:
+        val_g_loader = make_loader(val_g, batch_size=val_bs, num_workers=args.num_workers,
+                                   pin_memory=pin_mem, shuffle=False, persistent=persist)
+        val_p_loader = make_loader(val_p, batch_size=val_bs, num_workers=args.num_workers,
+                                   pin_memory=pin_mem, shuffle=False, persistent=persist)
 
     head_classes = num_classes * args.arcface_k if args.arcface else num_classes
     model = build_model(args.model, head_classes, args.dropout, args.emb_pool,
                         feat_dim=args.feat_dim, lstm_layers=args.lstm_layers).to(device)
+    if args.pretrained:
+        load_pretrained_weights(model, args.pretrained, skip_bn=args.pretrained_skip_bn)
     if args.grad_ckpt and hasattr(model, "set_grad_ckpt"):
         model.set_grad_ckpt(True)
         print("Gradient checkpointing: ON")
+    use_fast_p3d = (args.fast_p3d == "on") or (args.fast_p3d == "auto" and device.type == "cuda" and not is_rocm)
+    n_p3d = 0
+    for _m in model.modules():
+        if hasattr(_m, "fast_p3d"):
+            _m.fast_p3d = use_fast_p3d
+            n_p3d += 1
+    if n_p3d > 0:
+        print(f"2D-P3D fast path: {'ON' if use_fast_p3d else 'OFF'} ({n_p3d} blocks, mode={args.fast_p3d})")
     teachers = []
     if args.teacher_ckpts and args.kd_weight > 0.0:
         teachers = load_frozen_teachers(args.teacher_ckpts, device)
+        for _tm, _ in teachers:
+            for _m in _tm.modules():
+                if hasattr(_m, "fast_p3d"):
+                    _m.fast_p3d = use_fast_p3d
         print(f"Relational KD: loaded {len(teachers)} frozen teacher(s), kd_weight={args.kd_weight}")
     if args.arcface and args.switch_arcface_acc == 0.0 and args.arcface_warmup == 0.0:
         if hasattr(model, "forward_parts"):
@@ -1416,6 +1505,21 @@ def main():
         print(f"GRL View-Adversarial: {len(uniq_angs)} views, grl_weight={args.grl_weight}")
 
     train_params = list(model.parameters()) + (list(view_head.parameters()) if view_head is not None else [])
+    opt_params = train_params
+    if args.backbone_lr_mult != 1.0:
+        bb_mod = get_backbone_module(model)
+        bb_ids = {id(p) for p in bb_mod.parameters()} if bb_mod is not None else set()
+        bb_params = [p for p in model.parameters() if id(p) in bb_ids]
+        head_params = [p for p in train_params if id(p) not in bb_ids]
+        if bb_params and head_params:
+            opt_params = [
+                {"params": bb_params, "lr": args.lr * args.backbone_lr_mult, "lr_mult": args.backbone_lr_mult},
+                {"params": head_params, "lr": args.lr, "lr_mult": 1.0},
+            ]
+            print(f"Differential LR: backbone={len(bb_params)} tensors (x{args.backbone_lr_mult:.3g}), "
+                  f"head/other={len(head_params)} tensors (x1.0)")
+        else:
+            print("Differential LR: khong tach duoc backbone/head, giu nguyen LR dong deu.")
     criterion = nn.CrossEntropyLoss(label_smoothing=args.label_smoothing)
     if args.cautious:
         base_opt_cls = CautiousAdamW
@@ -1424,29 +1528,29 @@ def main():
         base_opt_cls = optim.AdamW if args.weight_decay > 0 else optim.Adam
         opt_kwargs = {"lr": args.lr, "weight_decay": args.weight_decay} if args.weight_decay > 0 else {"lr": args.lr}
     if args.optimizer == "sam":
-        optimizer = SAM(train_params, base_opt_cls, rho=args.rho, adaptive=False,
+        optimizer = SAM(opt_params, base_opt_cls, rho=args.rho, adaptive=False,
                         friendly=args.friendly_sam, friendly_lambda=args.friendly_lambda,
                         friendly_sigma=args.friendly_sigma, **opt_kwargs)
     elif args.optimizer == "asam":
-        optimizer = SAM(train_params, base_opt_cls, rho=args.rho, adaptive=True,
+        optimizer = SAM(opt_params, base_opt_cls, rho=args.rho, adaptive=True,
                         friendly=args.friendly_sam, friendly_lambda=args.friendly_lambda,
                         friendly_sigma=args.friendly_sigma, **opt_kwargs)
     elif args.optimizer == "sophia":
-        optimizer = SophiaG(train_params, lr=args.lr, rho=args.rho,
+        optimizer = SophiaG(opt_params, lr=args.lr, rho=args.rho,
                             weight_decay=args.weight_decay, ef_weight=args.sophia_ef)
     elif args.optimizer in ("samsophia", "asamsophia"):
         is_adaptive = (args.optimizer == "asamsophia")
         sam_rho = args.sam_rho if args.sam_rho is not None else (0.5 if is_adaptive else 0.05)
         ef_w = args.sophia_ef if args.sophia_ef > 0.0 else 1.0
         optimizer = SAM(
-            train_params, SophiaG, rho=sam_rho, adaptive=is_adaptive,
+            opt_params, SophiaG, rho=sam_rho, adaptive=is_adaptive,
             friendly=args.friendly_sam, friendly_lambda=args.friendly_lambda,
             friendly_sigma=args.friendly_sigma,
             base_rho=args.rho, lr=args.lr, betas=(0.9, 0.999),
             weight_decay=args.weight_decay, ef_weight=ef_w,
         )
     else:
-        optimizer = base_opt_cls(train_params, **opt_kwargs)
+        optimizer = base_opt_cls(opt_params, **opt_kwargs)
 
     ema = ModelEMA(model, decay=args.ema_decay) if args.ema_decay > 0.0 else None
     emb_dim_global = (model.head.in_features if getattr(model, "head", None) is not None
@@ -1485,20 +1589,27 @@ def main():
     base_sam_rho = (optimizer.param_groups[0].get("sam_rho", args.rho)
                     if args.optimizer in ("sam", "asam", "samsophia", "asamsophia") else None)
     for epoch in range(1, args.epochs + 1):
+        if args.freeze_backbone_epochs > 0 and epoch == 1:
+            n_frz = set_backbone_requires_grad(model, False)
+            print(f"  -> Epoch 1: DONG BANG backbone ({n_frz} tensors) trong {args.freeze_backbone_epochs} epoch dau")
+        elif args.freeze_backbone_epochs > 0 and epoch == args.freeze_backbone_epochs + 1:
+            n_unf = set_backbone_requires_grad(model, True)
+            print(f"  -> Epoch {epoch}: MO BANG backbone ({n_unf} tensors)")
+
         if args.lr_schedule == "cosine" and epoch > warm_end_epoch:
             scheduler = None
             rem = max(1, args.epochs - warm_end_epoch)
             prog = min(1.0, (epoch - warm_end_epoch) / rem)
             cur_lr = args.min_lr + 0.5 * (args.lr - args.min_lr) * (1.0 + math.cos(math.pi * prog))
             for pg in optimizer.param_groups:
-                pg["lr"] = cur_lr
+                pg["lr"] = cur_lr * pg.get("lr_mult", 1.0)
         elif decay_start_epoch is not None:
             scheduler = None
             rem = max(1, args.epochs - decay_start_epoch)
             prog = min(1.0, (epoch - decay_start_epoch) / rem)
             cur_lr = args.min_lr + 0.5 * (args.lr - args.min_lr) * (1.0 + math.cos(math.pi * prog))
             for pg in optimizer.param_groups:
-                pg["lr"] = cur_lr
+                pg["lr"] = cur_lr * pg.get("lr_mult", 1.0)
 
         cur_sam_rho = base_sam_rho
         if base_sam_rho is not None and args.rho_schedule != "none":
@@ -1560,7 +1671,7 @@ def main():
             use_sam_step = (args.optimizer in ("sam", "asam", "samsophia", "asamsophia")
                             and (batch_idx % args.sam_every == 0))
             if use_sam_step:
-                optimizer.zero_grad()
+                optimizer.zero_grad(set_to_none=True)
                 # Giu nguyen mask Dropout giua buoc 1 va buoc 2 cua SAM/ASAM
                 # de gradient diff (g_adv - g_base) cua samsophia khong dinh nhieu Dropout.
                 cpu_rng = torch.get_rng_state()
@@ -1580,7 +1691,7 @@ def main():
                 if use_scaler:
                     scaler.unscale_(optimizer)
                 if use_amp and not torch.isfinite(optimizer._grad_norm()):
-                    optimizer.zero_grad()
+                    optimizer.zero_grad(set_to_none=True)
                     if use_scaler:
                         scaler.update()
                     continue
@@ -1612,7 +1723,7 @@ def main():
                         for p in pg["params"]:
                             if "old_p" in optimizer.state[p]:
                                 p.data.copy_(optimizer.state[p]["old_p"])
-                    optimizer.zero_grad()
+                    optimizer.zero_grad(set_to_none=True)
                     if use_scaler:
                         scaler.update()
                     continue
@@ -1629,7 +1740,7 @@ def main():
                 enable_running_stats(model)
                 if view_head is not None:
                     enable_running_stats(view_head)
-                optimizer.zero_grad()
+                optimizer.zero_grad(set_to_none=True)
                 with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
                     loss, out, emb = compute_batch_loss(
                         model, x, y, criterion, args,
@@ -1642,7 +1753,7 @@ def main():
                 if use_scaler:
                     scaler.unscale_(optimizer.base_optimizer)
                 if use_amp and not torch.isfinite(optimizer._grad_norm()):
-                    optimizer.zero_grad()
+                    optimizer.zero_grad(set_to_none=True)
                     if use_scaler:
                         scaler.update()
                     continue
@@ -1653,12 +1764,12 @@ def main():
                 else:
                     scaler.step(optimizer.base_optimizer)
                 scaler.update()
-                optimizer.zero_grad()
+                optimizer.zero_grad(set_to_none=True)
             elif args.optimizer == "sophia":
                 enable_running_stats(model)
                 if view_head is not None:
                     enable_running_stats(view_head)
-                optimizer.zero_grad()
+                optimizer.zero_grad(set_to_none=True)
                 with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
                     loss, out, emb = compute_batch_loss(
                         model, x, y, criterion, args,
@@ -1671,7 +1782,7 @@ def main():
                 if use_scaler:
                     scaler.unscale_(optimizer)
                 if use_amp and not all(torch.isfinite(p.grad).all() for p in train_params if p.grad is not None):
-                    optimizer.zero_grad()
+                    optimizer.zero_grad(set_to_none=True)
                     if use_scaler:
                         scaler.update()
                     continue
@@ -1679,7 +1790,7 @@ def main():
                     torch.nn.utils.clip_grad_norm_(train_params, args.clip_grad)
                 scaler.step(optimizer, bs=x.size(0))
                 scaler.update()
-                optimizer.zero_grad()
+                optimizer.zero_grad(set_to_none=True)
 
                 if global_step % args.sophia_k == 0:
                     disable_running_stats(model)
@@ -1718,11 +1829,11 @@ def main():
                         loss_h = F.cross_entropy(out_h_f, y_hat)
                     loss_h.backward()
                     optimizer.update_hessian()
-                    optimizer.zero_grad()
+                    optimizer.zero_grad(set_to_none=True)
                     enable_running_stats(model)
                 global_step += 1
             else:
-                optimizer.zero_grad()
+                optimizer.zero_grad(set_to_none=True)
                 with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
                     loss, out, emb = compute_batch_loss(
                         model, x, y, criterion, args,
@@ -1735,7 +1846,7 @@ def main():
                 if use_scaler:
                     scaler.unscale_(optimizer)
                 if use_amp and not all(torch.isfinite(p.grad).all() for p in train_params if p.grad is not None):
-                    optimizer.zero_grad()
+                    optimizer.zero_grad(set_to_none=True)
                     if use_scaler:
                         scaler.update()
                     continue
@@ -1766,10 +1877,11 @@ def main():
             print(f"  -> train_acc {tr_acc:.2f}% >= {args.switch_arcface_acc:.1f}%, "
                   f"BAT ArcFace (m={args.arcface_m}, s={args.arcface_s}, warmup={args.arcface_warmup}) tu epoch {epoch + 1}")
 
-        cur_lr = optimizer.param_groups[0]["lr"]
+        cur_lr = optimizer.param_groups[-1]["lr"]
+        bb_lr_str = f" (bb={optimizer.param_groups[0]['lr']:.2e})" if len(optimizer.param_groups) > 1 else ""
         m_str = f" m={cur_m:.3f}" if args.arcface else ""
         rho_str = f" rho={cur_sam_rho:+.4f}" if (cur_sam_rho is not None and args.rho_schedule != "none") else ""
-        do_val = (epoch >= args.min_save_epoch) or (epoch % args.val_every == 0) or (epoch == args.epochs)
+        do_val = (not args.no_val) and ((epoch >= args.min_save_epoch) or (epoch % args.val_every == 0) or (epoch == args.epochs))
 
         pw_nm = pw_bg = pw_cl = pw_mean = float("nan")
         if do_val:
@@ -1804,7 +1916,7 @@ def main():
                 sel_score = r_mean
                 val_log_str = f"val Rank-1 {cond_str} mean {r_mean:.2f}"
 
-            print(f"Epoch [{epoch}/{args.epochs}] lr {cur_lr:.2e}{rho_str}{m_str} loss {tr_loss:.4f} acc {tr_acc:.2f}% | "
+            print(f"Epoch [{epoch}/{args.epochs}] lr {cur_lr:.2e}{bb_lr_str}{rho_str}{m_str} loss {tr_loss:.4f} acc {tr_acc:.2f}% | "
                   f"{val_log_str}")
 
             can_save = (epoch >= args.min_save_epoch) or (epoch == args.epochs and best_epoch == 0)
@@ -1826,8 +1938,9 @@ def main():
                 swad.on_val(model, epoch, sel_score)
         else:
             r_nm = r_bg = r_cl = r_mean = float("nan")
-            print(f"Epoch [{epoch}/{args.epochs}] lr {cur_lr:.2e}{rho_str}{m_str} loss {tr_loss:.4f} acc {tr_acc:.2f}% | "
-                  f"val (bo qua, val_every={args.val_every})")
+            val_msg = "val (no_val)" if args.no_val else f"val (bo qua, val_every={args.val_every})"
+            print(f"Epoch [{epoch}/{args.epochs}] lr {cur_lr:.2e}{bb_lr_str}{rho_str}{m_str} loss {tr_loss:.4f} acc {tr_acc:.2f}% | "
+                  f"{val_msg}")
 
         if args.lr_schedule == "acc" and args.decay_acc > 0 and decay_start_epoch is None and tr_acc >= args.decay_acc:
             decay_start_epoch = epoch
@@ -1839,6 +1952,24 @@ def main():
             if args.val_metric == "pairwise":
                 row += [pw_nm, pw_bg, pw_cl, pw_mean]
             csv.writer(f).writerow(row)
+
+    if args.no_val:
+        if swad is not None:
+            print("  [SWAD] bo qua vi --no_val dang bat.")
+        if ema is not None:
+            ema.apply_shadow(model)
+        ckpt_obj = {
+            "model": model.state_dict(), "args": vars(args),
+            "num_classes": num_classes, "epoch": args.epochs,
+            "val_mean": 0.0, "val_pool_mean": 0.0,
+            "val_metric": "none", "no_val": True,
+        }
+        torch.save(ckpt_obj, ckpt_path)
+        if ema is not None:
+            ema.restore(model)
+        best, best_epoch = 0.0, args.epochs
+        print(f"Xong (--no_val). Saved final epoch {args.epochs} (EMA={ema is not None}) -> {ckpt_path}")
+        return
 
     if swad is not None and swad.has_average():
         swad_state = swad.get_averaged_state(model.state_dict())
